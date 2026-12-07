@@ -1,0 +1,25 @@
+name: pinned stock verification
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind pull request candidate
+        if: github.event_name == 'pull_request'
+        run: test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+      - name: Bind main push candidate
+        if: github.event_name == 'push'
+        run: test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+      - name: Verify in pinned network-denied stock Hermes
+        run: bash scripts/verify-docker.sh

@@ -1,9 +1,54 @@
 # Hermes Temper
 
-**Hermes learns. Memory providers remember. Temper measures whether learning makes a difference.**
+Temper records bounded, profile-local evidence about recurring tool outcomes. Hermes still owns execution, skill learning and memory. Temper does not read transcripts, contact a provider, change prompts or tool results, or decide what caused an improvement.
 
-Temper is a planned observation-only plugin for Hermes Agent. Its first release will help operators identify recurring tool friction and view native skill activity without reading transcripts, contacting memory providers, or changing agent behavior. This repository does not yet contain a released or installable plugin.
+## Try Observe
 
-See [the Phase 0 design](docs/phase-0.md) for the first release's scope, evidence model and validation plan.
+This v0.1 candidate targets stock Hermes Agent `v0.23.6` (`a6d60eda2aa6d0bf59189a79647ca8e35600a141`) on Linux with in-process plugins. Use a **new, disposable** profile home and the pinned Hermes CLI. From this checkout:
 
-Inspired by [Atlas Evolution](https://github.com/sesantanajr/hermes-atlas-evolution). Temper uses its own implementation and takes a narrower approach: local evidence rather than lessons, policies or automatic improvements.
+```sh
+export HERMES_HOME=/absolute/path/to/disposable-hermes-home
+install -d -m 700 "$HERMES_HOME/plugins"
+test ! -e "$HERMES_HOME/plugins/temper" && test ! -L "$HERMES_HOME/plugins/temper" &&
+  cp -R temper "$HERMES_HOME/plugins/temper"
+hermes plugins validate "$HERMES_HOME/plugins/temper"
+hermes plugins doctor "$HERMES_HOME/plugins/temper" --ci
+hermes plugins enable temper
+```
+
+Start a fresh Hermes process for that profile and perform ordinary `read_file` or `search_files` work. Then ask what Temper observed:
+
+```sh
+hermes temper status
+hermes temper status --json
+hermes temper report --days 7 --json
+```
+
+`status` distinguishes no retained evidence, collecting, known partial coverage, and unavailable storage. Reports cover 1–30 inclusive UTC calendar days and show their date boundaries. For each tool class, the denominator is distinct classified hook outcomes in the selected window, not all execution attempts. `coverage.total_native_attempts` is `null` because no complete native census is available. An observed failure count can help pick what to investigate; it does not identify identical retries or prove that failures were avoidable.
+
+## What is retained
+
+- Temper listens to `post_tool_call` and `on_skill_lifecycle`. Native `ok` and `error` are heuristics for the pre-transform tool result; some refusals and agent-loop exits emit no post hook. Emitted `blocked` and `cancelled` statuses stay distinct. Empty, missing or oversized native IDs, conflicting observations, and unknown outcomes are excluded from classified denominators. A conflict attaches to the original retained observation, not a new attempt.
+- Skill counts are best-effort notices for successful native create, patch, edit and active load events. A load can be a prompt-path reference, not evidence of effective application. Reuse and reuse after patch are native flags, not causal judgments. Views without a lifecycle notice are not counted, and notices have no skill identity or revision audit trail.
+- Only enumerated observations, UTC dates, counts, and profile-keyed digests of bounded native tool identities enter the store. The public report emits neither the digests nor arguments, results, error text, paths, names or native IDs. The owning profile is fixed at plugin registration. Temper rejects unexpected symlinks, hard links, ownership, permissions, sizes and journal modes in its namespace. It does not repair a corrupt store. This is not protection against a hostile process running under the same Unix account or in the same Hermes process.
+- A registration has a 256-entry queue; its observer performs no database or network I/O. One background writer applies a 20,000-call cap and 30-day retention. The database is capped at 4 MiB and its rollback journal has a separate size budget. SQLite waits up to 40 ms per busy operation, not a hard deadline on the operating system. Collection prunes expired evidence on write, not while idle; reads still exclude expired dates. Native unload and normal process exit attempt a short drain. Startup, queue pressure, lock contention, and interruption can lose evidence. Drops persisted by the writer are attributed to the UTC day they were recorded. Pending counters describe only the reporting process and can overlap the persisted view; do not add them. Zero recorded drops is not proof of completeness.
+
+## Disable, uninstall or purge
+
+1. Run `hermes plugins disable temper`. A fresh process no longer registers Temper. Stop existing Hermes processes for this profile to end any in-flight collection.
+2. Run `hermes plugins remove temper`. It removes the plugin, not the observation data.
+3. To also erase the retained data, inspect and delete only `$HERMES_HOME/plugin-data/agent-plugin-temper-ca98e822` for the exact `plugins/temper` installation above. Keep the enclosing `plugin-data` directory and other plugin data. Purge does not remove backups; native session deletion does not purge Temper.
+
+## Verify
+
+See the [pinned stock verification workflow](.github/workflows/verify.yml) on the candidate. It bakes the official Hermes lock, then exercises native validation, Doctor, stock direct dispatch and the CLI with no model provider as an unprivileged user in a network-denied container. It reports the exercised timing workload and its observed percentiles. To verify a committed checkout on a Docker host with available space, run:
+
+```sh
+TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh
+```
+
+Hermes safe-worker mode suppresses plugin hooks: an empty report there is not an absence of tool activity. This fixture does not establish compatibility with full model-driven conversations, gateway, cron, Kanban, subagents, live providers, Hindsight, other plugins, or later Hermes releases. See the [Phase 0 charter](docs/phase-0.md) for the design and deferred work.
+
+## License and credit
+
+Maintainer: `jabez007`. Temper is `GPL-3.0-or-later`; [LICENSE](LICENSE) contains the GPL v3 text. Inspired by [Atlas Evolution](https://github.com/sesantanajr/hermes-atlas-evolution)'s use of stable recurrence categories and exposure; Temper uses its own implementation and does not depend on Atlas or Waypoint.
