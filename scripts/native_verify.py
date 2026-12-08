@@ -605,7 +605,8 @@ def wait_for_kanban_owner(home: Path, owner: subprocess.Popen[bytes]) -> None:
     def ready() -> bool:
         assert owner.poll() is None, f"native Kanban owner exited at startup: {owner.returncode}"
         verdict = discover_gateway_endpoint(home, timeout=1)
-        if verdict.state in ("absent", "starting"):
+        # Native startup treats a control timeout as a spent probe, not a refusal.
+        if verdict.state in ("absent", "starting") or verdict.reason_code == "control_timeout":
             return False
         assert verdict.state == "ready" and verdict.endpoint, (
             f"native Kanban owner discovery: {verdict.state} ({verdict.reason_code})"
