@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise pinned Hermes with stock dispatch and a scripted loopback turn."""
+"""Exercise pinned Hermes with stock dispatch, scripted turns and native Kanban."""
 from __future__ import annotations
 
 import importlib
@@ -9,6 +9,7 @@ import os
 import platform
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +38,9 @@ OBSERVATION_RESULT = "Temper observation arm: "
 TURN_REPLY = "TEMPER-FIXTURE-TURN-COMPLETE"
 TURN_KEY = "temper-loopback-fixture"
 TURN_CALL_IDS = ("call_fake_1", "call_fake_2")  # Pinned fake allocates IDs per server.
+KANBAN_SUMMARY = "Read the two disposable fixture files."
+KANBAN_BOARD = "temper-probe"
+HERMES_PIN = "a6d60eda2aa6d0bf59189a79647ca8e35600a141"
 
 
 def invoke(home: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -203,11 +207,12 @@ def registered_collector() -> Collector | None:
     return cast("Collector", callbacks[0].__self__) if callbacks else None
 
 
-def wait_for_observation(predicate: Callable[[], bool], failure: str) -> None:
-    deadline = time.monotonic() + 5
+def wait_for_observation(predicate: Callable[[], bool], failure: str, *, timeout: float = 5,
+                         interval: float = .01) -> None:
+    deadline = time.monotonic() + timeout
     while not predicate():
         assert time.monotonic() < deadline, failure
-        time.sleep(.01)
+        time.sleep(interval)
 
 
 def pending_drops(collector: Collector) -> dict:
@@ -494,16 +499,49 @@ def model_turn_producer(base_url: str) -> None:
         )
 
 
-def run_model_turn(directory: Path, paths: tuple[Path, Path], *, enabled: bool) -> tuple[dict, tuple[str, ...]]:
-    from tests.fakes.fake_llm_provider import FakeLLMServer, Response, Text, ToolCall, write_hermes_home
-
-    home = directory / ".hermes"
+def loopback_env(directory: Path) -> dict[str, str]:
     scratch = directory / "tmp"
     scratch.mkdir(parents=True)
     # No inherited credentials, proxies, profile/worker markers or bypasses.
     env = {name: os.environ[name] for name in ("PATH", "PYTHONPATH", "HERMES_RUNTIME_DIR")}
-    env.update(HOME=str(directory), HERMES_HOME=str(home), TMPDIR=str(scratch),
+    env.update(HOME=str(directory), HERMES_HOME=str(directory / ".hermes"), TMPDIR=str(scratch),
                XDG_CACHE_HOME=str(directory / "cache"), PYTHONDONTWRITEBYTECODE="1")
+    return env
+
+
+def scripted_replies(requests: list[dict], expected: list[tuple[str, dict]], ids: tuple[str, ...]) -> tuple[str, ...]:
+    # Count served responses, not script entries or repeated tool replies in later requests.
+    assert [record.get("response") for record in requests] == ["ToolCall"] * len(expected) + ["Text"], (
+        "provider did not serve exactly the scripted calls and final answer"
+    )
+    histories = [record["body"]["messages"] for record in requests]
+    offered = {tool["function"]["name"] for tool in requests[0]["body"]["tools"]}
+    assert {name for name, _ in expected} <= offered, "stock agent did not offer the scripted tools"
+    results = [[message for message in history if message["role"] == "tool"] for history in histories]
+    assert [tuple(message["tool_call_id"] for message in batch) for batch in results] == [
+        ids[:index] for index in range(len(ids) + 1)
+    ], "provider did not receive the native tool replies in sequence by original call ID"
+    calls = [call for message in histories[-1] if message["role"] == "assistant"
+             for call in message.get("tool_calls") or ()]
+    assert [(call["id"], call["function"]["name"], json.loads(call["function"]["arguments"])) for call in calls] == [
+        (call_id, name, arguments) for call_id, (name, arguments) in zip(ids, expected, strict=True)
+    ], "stock agent did not relay exactly the scripted calls"
+    return tuple(message["content"] for message in results[-1])
+
+
+def assert_read_replies(paths: tuple[Path, Path], replies: tuple[str, ...]) -> None:
+    found, missing = map(json.loads, replies)
+    assert BODY in found.get("content", "") and not found.get("error"), "present file returned no canary"
+    assert missing.get("not_found") is True and missing.get("error") == f"File not found: {paths[1]}", (
+        "absent file did not return a native not-found error"
+    )
+
+
+def run_model_turn(directory: Path, paths: tuple[Path, Path], *, enabled: bool) -> tuple[dict, tuple[str, ...]]:
+    from tests.fakes.fake_llm_provider import FakeLLMServer, Response, Text, ToolCall, write_hermes_home
+
+    home = directory / ".hermes"
+    env = loopback_env(directory)
     args = [{"path": str(path)} for path in paths]
     script: list[Response] = [ToolCall("read_file", arguments) for arguments in args]
     script.append(Text(TURN_REPLY))
@@ -516,36 +554,16 @@ def run_model_turn(directory: Path, paths: tuple[Path, Path], *, enabled: bool) 
                                cwd=directory, env=env, capture_output=True, text=True, timeout=60)
     assert child.returncode == 0, f"stock model turn exited {child.returncode}\n{child.stderr[-2000:]}"
 
-    # Count responses actually served, not entries in the script or repeated history in each request.
     requests = [record for record in provider.requests if record["kind"] == "main"]
-    assert [record.get("response") for record in requests] == ["ToolCall", "ToolCall", "Text"], (
-        "provider did not serve exactly two call responses and a final answer"
-    )
-    histories = [record["body"]["messages"] for record in requests]
-    offered = {tool["function"]["name"] for tool in requests[0]["body"]["tools"]}
-    assert "read_file" in offered, "stock agent did not offer read_file"
-    results = [[message for message in history if message["role"] == "tool"] for history in histories]
-    assert [tuple(message["tool_call_id"] for message in batch) for batch in results] == [
-        (), TURN_CALL_IDS[:1], TURN_CALL_IDS,
-    ], "provider did not receive both tool results in sequence with the original call IDs"
-    calls = [call for message in histories[-1] if message["role"] == "assistant"
-             for call in message.get("tool_calls") or ()]
-    assert [(call["id"], call["function"]["name"], json.loads(call["function"]["arguments"])) for call in calls] == [
-        (call_id, "read_file", arguments) for call_id, arguments in zip(TURN_CALL_IDS, args, strict=True)
-    ], "stock agent did not relay exactly the scripted read calls"
-    replies = tuple(message["content"] for message in results[-1])
-    found, missing = map(json.loads, replies)
-    assert BODY in found.get("content", "") and not found.get("error"), "present file returned no canary"
-    assert missing.get("not_found") is True and missing.get("error") == f"File not found: {paths[1]}", (
-        "absent file did not return a native not-found error"
-    )
+    replies = scripted_replies(requests, [("read_file", arguments) for arguments in args], TURN_CALL_IDS)
+    assert_read_replies(paths, replies)
 
     store = home / "plugin-data" / NAMESPACE
     summary = {
         "main_model_requests": len(requests),
         "requested_tool_calls": sum(record["response"] == "ToolCall" for record in requests),  # one call per response
         "returned_file_reads": {"total": len(replies), "ok": 1, "not_found": 1},
-        "distinct_returned_call_ids": len({message["tool_call_id"] for message in results[-1]}),
+        "distinct_returned_call_ids": len(set(TURN_CALL_IDS)),  # verified against the wire above
         "producer_exit": child.returncode,
         "temper_store_present_before_report": store.exists(),
     }
@@ -579,6 +597,202 @@ def assert_native_model_turn(fixture: Path) -> None:
         assert actual["schema_version"] == 1 and actual["state"] == "collecting", actual
         assert actual["coverage"]["total_native_attempts"] is None and not actual["skills"], actual
         assert not any(actual["exclusions"].values()) and not actual["drops"], actual
+
+
+def wait_for_kanban_owner(home: Path, owner: subprocess.Popen[bytes]) -> None:
+    from hermes_cli.gateway_runtime import discover_gateway_endpoint
+
+    def ready() -> bool:
+        assert owner.poll() is None, f"native Kanban owner exited at startup: {owner.returncode}"
+        verdict = discover_gateway_endpoint(home, timeout=1)
+        if verdict.state in ("absent", "starting"):
+            return False
+        assert verdict.state == "ready" and verdict.endpoint, (
+            f"native Kanban owner discovery: {verdict.state} ({verdict.reason_code})"
+        )
+        assert verdict.endpoint.profile_id == str(home) and verdict.endpoint.code_sha == HERMES_PIN
+        return True
+
+    wait_for_observation(ready, "native Kanban owner did not become ready", timeout=45, interval=.1)
+
+
+def kanban_event(card: dict, run_id: int, kind: str) -> dict:
+    matches = [event["payload"] for event in card["events"]
+               if event["run_id"] == run_id and event["kind"] == kind]
+    assert len(matches) == 1, f"expected one native {kind} event for the completed run"
+    return matches[0]
+
+
+def worker_exited(worker: dict) -> bool:
+    # Only the exact PID/birth published by this board in this container; never signal it.
+    birth = worker["started_at"].rsplit("|", 1)[-1]
+    assert birth.isdecimal(), "native worker birth was not verified"
+    try:
+        stat = Path(f"/proc/{worker['pid']}/stat").read_text().rsplit(")", 1)[1].split()
+    except FileNotFoundError:
+        return True
+    return stat[0] in ("Z", "X") or stat[19] != birth  # state (field 3), start ticks (field 22)
+
+
+def read_kanban_policy(home: Path, admitted: dict) -> dict:
+    # Pin the native owner's durable policy, not an environment flag or the generic platform label.
+    db = home / "state.db"
+    assert admitted["db"] == str(db), "owner admission did not name the disposable state DB"
+    session_id = admitted["session_id"]
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+        row = conn.execute("SELECT value FROM state_meta WHERE key = ?",
+                           ("gateway.local_policy.v1:" + session_id,)).fetchone()
+    assert row is not None, "native owner did not persist the admitted session policy"
+    receipt = json.loads(row[0])
+    assert (receipt["session_id"], receipt["request_id"], receipt["profile_id"]) == (
+        session_id, admitted["request_id"], str(home)
+    ), "stored session does not match the native owner admission"
+    return receipt["policy"]
+
+
+def verify_kanban_worker(home: Path, card: dict, task_id: str, owner_pid: int, log: str) -> tuple[dict, dict]:
+    assert card["task"]["status"] == "done" and len(card["runs"]) == 1, "card did not complete in one native run"
+    run = card["runs"][0]
+    run_id = run["id"]
+    assert (run["profile"], run["status"], run["outcome"], run["summary"]) == (
+        "default", "done", "completed", KANBAN_SUMMARY
+    ), "native run is not the probe completion"
+    admitted = kanban_event(card, run_id, "owner_admitted")
+    assert admitted["pid"] == owner_pid and admitted["request_id"] == "kanban:" + json.dumps(
+        [KANBAN_BOARD, task_id, run_id], separators=(",", ":")
+    ), "native owner did not admit this board/card/run"
+    assert f"Session: {admitted['session_id']}" in log.splitlines(), "submitter did not receive that admission"
+    bound = kanban_event(card, run_id, "worker_bound")
+    result = kanban_event(card, run_id, "worker_result")
+    assert result == {"pid": bound["pid"], "claim_lock": bound["claim_lock"], "exit_code": 0,
+                      "last_output": TURN_REPLY}, "bound interpreter did not return the scripted success"
+    kanban_event(card, run_id, "completed")
+    spawned = kanban_event(card, run_id, "spawned")
+    assert len({spawned["pid"], bound["pid"], owner_pid}) == 3, "submitter, worker and owner were not distinct"
+    for worker in (spawned, bound):
+        wait_for_observation(lambda: worker_exited(worker), "native worker process did not exit")
+    policy = read_kanban_policy(home, admitted)
+    context = json.loads(policy["kanban_json"])
+    assert (context["board"], context["task_id"], context["run_id"], context["claim_lock"]) == (
+        KANBAN_BOARD, task_id, run_id, bound["claim_lock"]
+    ), "worker context does not match this attempt"
+    assert (policy["source"], policy["platform"], policy["safe_mode"], policy["ignore_user_config"]) == (
+        "kanban", "cli", False, False
+    ), "this attempt was not the ordinary Kanban worker policy"
+    return run, policy
+
+
+def run_kanban_card(home: Path, workspace: Path, env: dict[str, str]) -> tuple[str, int, dict]:
+    from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+
+    def board(*args: str) -> str:
+        return cli(home, "kanban", "--board", KANBAN_BOARD, *args, env=env)
+
+    task_id = json.loads(board("create", "Temper coverage probe", "--assignee", "default",
+                               "--workspace", f"dir:{workspace}", "--json"))["id"]
+    with (home / "fixture-owner.log").open("wb") as log_file:
+        owner = subprocess.Popen((*HERMES, "--profile", "default", "gateway", "run", "--quiet"),
+                                 cwd=workspace, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=log_file, stderr=subprocess.STDOUT)
+    try:
+        wait_for_kanban_owner(home, owner)
+        tick = json.loads(board("dispatch", "--max", "1", "--json"))
+        assert [entry["task_id"] for entry in tick["spawned"]] == [task_id], "native dispatcher did not spawn the card"
+        log_path = home / "kanban" / "boards" / KANBAN_BOARD / "logs" / f"{task_id}.log"
+
+        def exit_recorded() -> bool:
+            assert owner.poll() is None, f"native Kanban owner stopped during the attempt: {owner.returncode}"
+            return log_path.is_file() and any(line.startswith(KANBAN_WORKER_EXIT_TRAILER) and line.endswith("\n")
+                                              for line in log_path.read_text().splitlines(keepends=True))
+
+        wait_for_observation(exit_recorded, "native Kanban submitter did not publish an exit", timeout=75, interval=.1)
+        log = log_path.read_text()
+        # The native writer emits one flushed line. Read its complete value, not just the prefix.
+        exits = [line.removeprefix(KANBAN_WORKER_EXIT_TRAILER) for line in log.splitlines()
+                 if line.startswith(KANBAN_WORKER_EXIT_TRAILER)]
+        assert exits == ["0"], f"native Kanban submitter exit: {exits}"
+        card = json.loads(board("show", task_id, "--json"))
+        run, policy = verify_kanban_worker(home, card, task_id, owner.pid, log)
+        # Only reap after observing both actual exits. A tick while the completed submitter
+        # is still alive may terminate it and would not demonstrate normal completion.
+        reaped = json.loads(board("dispatch", "--max", "0", "--json"))
+        assert not (reaped["spawned"] or reaped["reaped_terminal_workers"] or reaped["crashed"])
+        provenance = {"task_status": card["task"]["status"], "source": policy["source"],
+                      "policy_platform": policy["platform"], "safe_mode": policy["safe_mode"],
+                      "submitter_exit": int(exits[0]), "managed_worker_exited": True,
+                      "worker_result_exit_code": 0, "managed_worker_os_exit_code": None}
+    finally:
+        # The owner, unlike the dispatcher/managed children, is this verifier's own process.
+        # Ctrl-C is a native graceful stop. The enclosing disposable container owns timeout cleanup.
+        if owner.poll() is None:
+            owner.send_signal(signal.SIGINT)
+        owner.wait(timeout=30)
+    assert owner.returncode == 0, f"native Kanban owner did not stop cleanly: {owner.returncode}"
+    return task_id, run["id"], provenance
+
+
+def assert_native_kanban(fixture: Path) -> None:
+    from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall, write_hermes_home
+
+    with TemporaryDirectory(prefix="kanban-", dir=fixture.parent.parent) as directory:
+        root = Path(directory)
+        home, workspace = root / ".hermes", root / "workspace"
+        workspace.mkdir()
+        env = loopback_env(root)
+        env["HERMES_KANBAN_HOME"] = str(home)  # operator board root, not worker identity
+        paths = (workspace / fixture.name, workspace / "temperKanbanMissingCanary_48.txt")
+        shutil.copyfile(fixture, paths[0])
+        expected = [("read_file", {"path": str(path)}) for path in paths]
+        expected.append(("kanban_complete", {"summary": KANBAN_SUMMARY}))
+        ids = (*TURN_CALL_IDS, "call_fake_3")
+        with FakeLLMServer([*(ToolCall(name, args) for name, args in expected), Text(TURN_REPLY)],
+                           api_key=TURN_KEY) as provider:
+            write_hermes_home(home, provider.base_url, api_key=TURN_KEY, extra_config=(
+                "updates:\n  check: false\nkanban:\n  dispatch_in_gateway: false\n"
+                "platform_toolsets:\n  cli: [file]\n"
+            ))
+            shutil.copytree(CANDIDATE, home / "plugins" / "temper")
+            cli(home, "plugins", "enable", "temper", env=env)
+            cli(home, "kanban", "boards", "create", KANBAN_BOARD, env=env)
+            task_id, run_id, provenance = run_kanban_card(home, workspace, env)
+        requests = [record for record in provider.requests if record["kind"] == "main"]
+        replies = scripted_replies(requests, expected, ids)
+        assert_read_replies(paths, replies[:2])
+        assert any(message["role"] == "user" and f"work kanban task {task_id}" in message["content"]
+                   for message in requests[0]["body"]["messages"]), "provider did not see the admitted card prompt"
+        completion = json.loads(replies[2])
+        assert (completion["ok"], completion["task_id"], completion["run_id"]) == (
+            True, task_id, run_id
+        ), "native completion reply did not close the admitted run"
+        report_kanban_coverage(home, paths, env, provenance, len(requests), ids)
+
+
+def report_kanban_coverage(home: Path, paths: tuple[Path, Path], env: dict[str, str],
+                           provenance: dict, main_requests: int, ids: tuple[str, ...]) -> None:
+    db_present = (home / "plugin-data" / NAMESPACE / "temper.sqlite3").is_file()
+    actual = report(home, env=env)  # Separate stock CLI, after both worker processes exited.
+    if db_present:
+        artifact_privacy(home, actual, paths[0], extra_canaries=(str(paths[1]), *ids, TURN_KEY))
+    readable = db_present and actual["state"] != "unavailable"
+    print(json.dumps({
+        "fixture": "native_kanban_worker", "surface": "kanban.run/agent.managed_worker",
+        "captured_at_utc": datetime.now(timezone.utc).isoformat(), "provider": "scripted_loopback",
+        **provenance, "main_model_requests": main_requests,
+        "distinct_returned_call_ids": len(set(ids)), "attempted_probe_reads": 2,
+        "returned_file_reads": {"ok": 1, "not_found": 1}, "outside_temper_tool_allowlist": 1,
+        "classified_file_reads": sum(row["count"] for row in actual["patterns"]
+                                     if row["tool_class"] == "file_read") if readable else None,
+        "exclusions": actual["exclusions"] if readable else None,
+        "drops": actual["drops"] if readable else None, "report": actual,
+        "temper_db_present_before_report": db_present, "duplicate_hook_callbacks": None,
+        "total_native_attempts": None,
+        "safe_worker_contrast": "not exercised: pinned Kanban admission has no safe-mode input; "
+                                "no safe-worker call ledger, exits or retained counts",
+    }, sort_keys=True), flush=True)
+    assert actual["schema_version"] == 1 and actual["coverage"]["total_native_attempts"] is None, actual
+    # Missing observations are the measurement, not a verdict on the worker or the plugin.
+    assert all(row["tool_class"] == "file_read" and row["classified_unique_denominator"] <= 2
+               for row in actual["patterns"]), "report attributed more than the independently verified probe scope"
 
 
 def main() -> None:
@@ -647,6 +861,7 @@ def main() -> None:
           "multiplexed profile isolation, fail-open corruption, artifact privacy, disable, uninstall and purge")
     observation_timing(fixture)
     assert_native_model_turn(fixture)
+    assert_native_kanban(fixture)
 
 
 if __name__ == "__main__":
