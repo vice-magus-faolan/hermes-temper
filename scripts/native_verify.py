@@ -682,7 +682,50 @@ def verify_kanban_worker(home: Path, card: dict, task_id: str, owner_pid: int, l
     return run, policy
 
 
-def run_kanban_card(home: Path, workspace: Path, env: dict[str, str]) -> tuple[str, int, dict]:
+def kanban_ledger_progress(board_dir: Path, task_id: str) -> dict[str, int] | None:
+    # This is a diagnostic read, not a second operator tick. Never select event payloads.
+    kinds = ("spawned", "owner_admitted", "worker_bound", "worker_result", "worker_lost", "completed")
+    try:
+        with closing(sqlite3.connect((board_dir / "kanban.db").as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            rows = dict(conn.execute("""
+                SELECT kind, count(*) FROM task_events
+                WHERE task_id = ? AND run_id IS NOT NULL
+                GROUP BY kind
+            """, (task_id,)))
+    except sqlite3.Error:
+        return None  # unreadable is not an empty ledger
+    return {kind: rows.get(kind, 0) for kind in kinds}
+
+
+def print_kanban_failure(board_dir: Path, task_id: str, stage: str, requests: list[dict],
+                         owner_exit: int | None) -> None:
+    from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+
+    try:
+        log = (board_dir / "logs" / f"{task_id}.log").read_text(errors="replace")
+        lines = set(log.split("\n")[:-1])  # only complete lines, even if the submitter is still alive
+    except OSError:
+        lines = set()
+    # The submitter renders GatewayRPCError as a bounded reason. Never echo the line or its suffix.
+    refusal_codes = ("permission_denied", "profile_mismatch", "invalid_params", "invalid_kanban_claim",
+                     "stale_kanban_claim", "workspace_unavailable")
+    posts = [record for record in requests.copy() if record["kind"] in ("main", "aux")]
+    print(json.dumps({
+        "fixture": "native_kanban_failure", "stage": stage, "owner_exit": owner_exit,
+        "board_events": kanban_ledger_progress(board_dir, task_id),
+        "submitter_exits": [code for code in (0, 1, 75, 78, 130) if f"{KANBAN_WORKER_EXIT_TRAILER}{code}" in lines],
+        "submitter_refusal_codes": [code for code in refusal_codes if f"Kanban owner refused: {code}" in lines],
+        "provider_posts": len(posts),
+        "provider_main_posts": sum(record["kind"] == "main" for record in posts),
+        # The pinned fake records valid JSON POSTs before checking the Bearer header (401 on mismatch).
+        "provider_key_rejections": sum(record["auth"] != f"Bearer {TURN_KEY}" for record in posts),
+        "provider_main_responses_selected": sum(
+            record["kind"] == "main" and record.get("response") in ("ToolCall", "Text") for record in posts
+        ),
+    }, sort_keys=True), flush=True)
+
+
+def run_kanban_card(home: Path, workspace: Path, env: dict[str, str], requests: list[dict]) -> tuple[str, int, dict]:
     from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
     def board(*args: str) -> str:
@@ -690,37 +733,47 @@ def run_kanban_card(home: Path, workspace: Path, env: dict[str, str]) -> tuple[s
 
     task_id = json.loads(board("create", "Temper coverage probe", "--assignee", "default",
                                "--workspace", f"dir:{workspace}", "--json"))["id"]
+    board_dir = home / "kanban" / "boards" / KANBAN_BOARD
     with (home / "fixture-owner.log").open("wb") as log_file:
         owner = subprocess.Popen((*HERMES, "--profile", "default", "gateway", "run", "--quiet"),
                                  cwd=workspace, env=env, stdin=subprocess.DEVNULL,
                                  stdout=log_file, stderr=subprocess.STDOUT)
+    stage = "owner_readiness"
     try:
         wait_for_kanban_owner(home, owner)
+        stage = "dispatch"
         tick = json.loads(board("dispatch", "--max", "1", "--json"))
         assert [entry["task_id"] for entry in tick["spawned"]] == [task_id], "native dispatcher did not spawn the card"
-        log_path = home / "kanban" / "boards" / KANBAN_BOARD / "logs" / f"{task_id}.log"
+        log_path = board_dir / "logs" / f"{task_id}.log"
 
         def exit_recorded() -> bool:
             assert owner.poll() is None, f"native Kanban owner stopped during the attempt: {owner.returncode}"
             return log_path.is_file() and any(line.startswith(KANBAN_WORKER_EXIT_TRAILER) and line.endswith("\n")
                                               for line in log_path.read_text().splitlines(keepends=True))
 
+        stage = "submitter_exit"
         wait_for_observation(exit_recorded, "native Kanban submitter did not publish an exit", timeout=75, interval=.1)
         log = log_path.read_text()
         # The native writer emits one flushed line. Read its complete value, not just the prefix.
         exits = [line.removeprefix(KANBAN_WORKER_EXIT_TRAILER) for line in log.splitlines()
                  if line.startswith(KANBAN_WORKER_EXIT_TRAILER)]
-        assert exits == ["0"], f"native Kanban submitter exit: {exits}"
+        assert exits == ["0"], "native Kanban submitter did not record one normal exit"
+        stage = "completed_worker_provenance"
         card = json.loads(board("show", task_id, "--json"))
         run, policy = verify_kanban_worker(home, card, task_id, owner.pid, log)
         # Only reap after observing both actual exits. A tick while the completed submitter
         # is still alive may terminate it and would not demonstrate normal completion.
+        stage = "post_exit_reap"
         reaped = json.loads(board("dispatch", "--max", "0", "--json"))
         assert not (reaped["spawned"] or reaped["reaped_terminal_workers"] or reaped["crashed"])
         provenance = {"task_status": card["task"]["status"], "source": policy["source"],
                       "policy_platform": policy["platform"], "safe_mode": policy["safe_mode"],
                       "submitter_exit": int(exits[0]), "managed_worker_exited": True,
                       "worker_result_exit_code": 0, "managed_worker_os_exit_code": None}
+    except Exception:
+        print_kanban_failure(board_dir, task_id, stage, requests, owner.poll())
+        # CLI exceptions can contain raw stderr; even a chained traceback would publish it.
+        raise AssertionError(f"native Kanban failed at {stage}; see native_kanban_failure") from None
     finally:
         # The owner, unlike the dispatcher/managed children, is this verifier's own process.
         # Ctrl-C is a native graceful stop. The enclosing disposable container owns timeout cleanup.
@@ -751,10 +804,16 @@ def assert_native_kanban(fixture: Path) -> None:
                 "updates:\n  check: false\nkanban:\n  dispatch_in_gateway: false\n"
                 "platform_toolsets:\n  cli: [file]\n"
             ))
+            # Unlike the in-process fixture, the managed worker resolves its own route. The pinned
+            # resolver will not implicitly send OPENAI_API_KEY to this custom loopback endpoint.
+            config_path = home / "config.yaml"
+            config = config_path.read_text()
+            assert config.startswith("model:\n"), "pinned fake provider config no longer starts with the model block"
+            config_path.write_text(config.replace("model:\n", "model:\n  key_env: OPENAI_API_KEY\n", 1))
             shutil.copytree(CANDIDATE, home / "plugins" / "temper")
             cli(home, "plugins", "enable", "temper", env=env)
             cli(home, "kanban", "boards", "create", KANBAN_BOARD, env=env)
-            task_id, run_id, provenance = run_kanban_card(home, workspace, env)
+            task_id, run_id, provenance = run_kanban_card(home, workspace, env, provider.requests)
         requests = [record for record in provider.requests if record["kind"] == "main"]
         replies = scripted_replies(requests, expected, ids)
         assert_read_replies(paths, replies[:2])
