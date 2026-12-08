@@ -11,11 +11,14 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from typing import cast
 from unittest.mock import patch
 
-from temper.runtime import Collector, Fact, MAX_DB_BYTES, MAX_JOURNAL_BYTES
+from temper.runtime import Collector, Fact, MAX_DB_BYTES, MAX_JOURNAL_BYTES, Store
 
 
 def wait_for(predicate, timeout=5):
@@ -114,6 +117,59 @@ class TemperTests(unittest.TestCase):
         self.assertEqual({(item["reused"], item["reuse_after_patch"]) for item in skills},
                          {(None, None), (True, False)})
         self.assertNotIn("skill-canary-01", json.dumps(skills))
+
+    @contextmanager
+    def _contended_startup(self):
+        self.collector.close()  # setUp seeded a valid schema; only the blocker will hold it now.
+        busy = Event()
+        open_writer = Store.writer
+
+        @contextmanager
+        def observe_writer(store):
+            try:
+                with open_writer(store) as writer:
+                    yield writer
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    busy.set()
+                raise
+
+        with closing(sqlite3.connect(self.db, isolation_level=None)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            with patch.object(Store, "writer", observe_writer):
+                collector = Collector(self.root, clock=lambda: self.now)
+                try:
+                    # Observe a real startup timeout before delivering any calls or releasing the lock.
+                    self.assertTrue(busy.wait(5), "startup writer did not hit the held SQLite lock")
+                    yield collector, blocker
+                finally:
+                    collector.close()
+
+    def test_startup_lock_recovers_and_persists_initializing_drops_once(self):
+        day = datetime.fromtimestamp(self.now, timezone.utc).date().isoformat()
+        reader = Store(self.root)  # read() opens its own read-only connection; no local counters.
+        with self._contended_startup() as (collector, blocker):
+            started = time.monotonic()
+            for index in range(8):
+                emit(collector, call=f"during-startup-{index}")
+            self.assertLess(time.monotonic() - started, .25)
+            self.assertEqual(reader.read(day, day)["patterns"], [])
+            blocker.execute("ROLLBACK")
+            ready(collector)
+            wait_for(lambda: reader.read(day, day)["drops"] == {"initializing": 8})
+            emit(collector, call="after-startup", status="ok")
+            flush(collector)
+            emit(collector, call="after-first-flush", status="ok")
+            flush(collector)
+            actual = reader.read(day, day)
+            self.assertEqual(actual["patterns"], [dict(tool_class="file_read", outcome_class="ok", count=2,
+                                                       classified_unique_denominator=2)])
+            self.assertEqual(actual["drops"], {"initializing": 8})
+
+    def test_close_stops_startup_retry_while_lock_is_held(self):
+        with self._contended_startup() as (collector, _blocker):
+            collector.close()
+            self.assertFalse(collector._worker.is_alive(), "writer outlived the bounded shutdown wait")
 
     def test_busy_writer_queue_pressure_and_recovery(self):
         samples = []
@@ -226,6 +282,8 @@ class TemperTests(unittest.TestCase):
         corrupt = Collector(self.root)
         self.addCleanup(corrupt.close)
         self.assertEqual(corrupt.status()["state"], "unavailable")
+        corrupt._worker.join(timeout=1)
+        self.assertFalse(corrupt._worker.is_alive(), "corrupt storage must not enter startup retry")
         self.assertEqual(self.db.read_bytes(), b"not sqlite")
 
 

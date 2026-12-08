@@ -12,7 +12,7 @@ import stat
 import threading
 import time
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -343,9 +343,24 @@ class Collector:
             with self._drop_lock:
                 self._drops -= pending
 
+    def _open_writer(self, stack: ExitStack) -> tuple[sqlite3.Connection, bytes] | None:
+        # Retry entry only; a failed entry closes its connection and registers no exit.
+        while True:
+            try:
+                return stack.enter_context(self._store.writer())
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                    raise
+                if self._closed.wait(BUSY_SECONDS):
+                    return None
+
     def _run(self) -> None:
         try:
-            with self._store.writer() as (conn, key):
+            with ExitStack() as stack:
+                opened = self._open_writer(stack)
+                if opened is None:
+                    return
+                conn, key = opened
                 self._key = key
                 self._ready.set()
                 while not self._closed.is_set() or not self._queue.empty():
