@@ -56,7 +56,7 @@ This is a descriptive comparison of retained observations, not all native attemp
 
 ## Verify
 
-See the [pinned stock verification workflow](.github/workflows/verify.yml) on the candidate. It bakes the official Hermes lock, then exercises native validation, Doctor, stock direct dispatch and the CLI with no model provider as an unprivileged user in a network-denied container. It reports the exercised timing workload and its observed percentiles. To verify a committed checkout on a Docker host with available space, run:
+See the [pinned stock verification workflow](.github/workflows/verify.yml) on the candidate. It bakes the official Hermes lock, then exercises native validation, Doctor, stock direct dispatch and the CLI with no model provider as an unprivileged user in a network-denied container. Its log reports paired dispatch timings, capture and storage snapshots; see [how to read the observation benchmark](docs/phase-0.md#reading-the-hosted-observation-benchmark). To verify a committed checkout on a Docker host with available space, run:
 
 ```sh
 TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh
