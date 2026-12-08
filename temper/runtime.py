@@ -226,13 +226,23 @@ class Store:
                 self._count(conn, DailyFact(today.isoformat(), "drop", label), count)
 
     def read(self, start: str, end: str) -> dict:
+        return self.read_windows((start, end))[0]
+
+    def read_windows(self, *windows: tuple[str, str], tool_class: str | None = None) -> tuple[dict, ...]:
+        """Read all requested windows from one validated rollback-journal snapshot."""
         with self._connect(writer=False) as conn, _transaction(conn, "BEGIN"):
             self._schema_key(conn)
-            rows = conn.execute("SELECT tool_class, outcome, conflicted, count(*) FROM calls "
-                                "WHERE day BETWEEN ? AND ? GROUP BY tool_class, outcome, conflicted "
-                                "ORDER BY tool_class, outcome, conflicted", (start, end)).fetchall()
-            daily = conn.execute("SELECT kind, label, flags, sum(count) FROM daily WHERE day BETWEEN ? AND ? "
-                                 "GROUP BY kind, label, flags ORDER BY kind, label, flags", (start, end)).fetchall()
+            return tuple(self._read_window(conn, start, end, tool_class) for start, end in windows)
+
+    @staticmethod
+    def _read_window(conn: sqlite3.Connection, start: str, end: str, tool_class: str | None) -> dict:
+        # Conflict rows retain only their original tool; the other tool may have been the selected one.
+        rows = conn.execute("SELECT tool_class, outcome, conflicted, count(*) FROM calls "
+                            "WHERE day BETWEEN ? AND ? AND (? IS NULL OR tool_class = ? OR conflicted != 0) "
+                            "GROUP BY tool_class, outcome, conflicted ORDER BY tool_class, outcome, conflicted",
+                            (start, end, tool_class, tool_class)).fetchall()
+        daily = conn.execute("SELECT kind, label, flags, sum(count) FROM daily WHERE day BETWEEN ? AND ? "
+                             "GROUP BY kind, label, flags ORDER BY kind, label, flags", (start, end)).fetchall()
         return _summarize(rows, daily)
 
 

@@ -14,7 +14,13 @@ import subprocess
 import sys
 import time
 from contextlib import closing, contextmanager
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import MethodType
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from temper.runtime import Collector
 
 HERMES = (sys.executable, "-m", "hermes_cli.main")
 CANDIDATE = Path(__file__).resolve().parents[1] / "temper"
@@ -43,6 +49,11 @@ def report(home: Path) -> dict:
     return json.loads(cli(home, "temper", "report", "--days", "7", "--json"))
 
 
+def compare(home: Path, baseline: str, comparison: str) -> dict:
+    return json.loads(cli(home, "temper", "compare", "--tool", "file_read", "--outcome", "error",
+                          "--baseline", baseline, baseline, "--comparison", comparison, comparison, "--json"))
+
+
 def install(home: Path, *, diagnostics: bool = False) -> None:
     target = home / "plugins" / "temper"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -51,6 +62,14 @@ def install(home: Path, *, diagnostics: bool = False) -> None:
         print(cli(home, "plugins", "validate", str(target)), end="")
         print(cli(home, "plugins", "doctor", str(target), "--ci"), end="")
     print(cli(home, "plugins", "enable", "temper"), end="")
+    if diagnostics:
+        root = home / "plugin-data" / NAMESPACE
+        today = datetime.now(timezone.utc).date()
+        assert not root.exists(), "Temper store exists before the fresh-profile comparison"
+        fresh = compare(home, (today - timedelta(days=2)).isoformat(), (today - timedelta(days=1)).isoformat())
+        assert fresh["state"] == "insufficient_evidence" and fresh["reasons"] == {"store": ["store_missing"]}, fresh
+        assert not root.exists(), "Native compare created the Temper store"
+        print("Native compare: fresh enabled profile remained without a Temper store")
     deadline = time.monotonic() + 10
     while True:
         status = json.loads(cli(home, "temper", "status", "--json"))
@@ -172,6 +191,63 @@ def stock_tools() -> None:
         importlib.import_module(f"tools.{module}")
 
 
+def stock_compare_facts(fixture: Path, baseline: date, comparison: date) -> None:
+    from hermes_cli.plugins import get_plugin_manager
+
+    # Set only Temper's fixture clock. Hermes discovery, registration, and the tool producer are stock.
+    callback = next(cb for cb in get_plugin_manager().iter_hook_callbacks("post_tool_call")
+                    if isinstance(cb, MethodType) and cb.__qualname__ == "Collector.post_tool_call")
+    collector = cast("Collector", callback.__self__)
+    assert collector._ready.wait(5) and collector._key is not None, "Temper writer did not start"
+    missing = fixture.with_name("file-not-present-39.txt")
+    for day, errors in ((baseline, 1), (comparison, 3)):
+        instant = datetime.combine(day, datetime.min.time(), timezone.utc).timestamp()
+        collector._clock = lambda instant=instant: instant
+        for index in range(5):
+            label = f"evaluate-{day}-{index}"
+            path = missing if index < errors else fixture
+            observed = dispatch("read_file", {"path": str(path)}, label, CALL_PREFIX + label)
+            if index < errors:
+                assert json.loads(observed).get("error"), observed
+            else:
+                assert BODY in observed, observed
+        deadline = time.monotonic() + 5
+        while collector._queue.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert not collector._queue.unfinished_tasks, "Temper did not persist the synthetic window"
+
+
+def assert_native_compare(home: Path, other: Path, root: Path, fixture: Path) -> None:
+    def snapshot(directory: Path) -> dict:
+        return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in directory.iterdir()}
+
+    today = datetime.now(timezone.utc).date()
+    baseline, comparison = today - timedelta(days=2), today - timedelta(days=1)
+    with native_profile(home):
+        stock_compare_facts(fixture, baseline, comparison)
+    before = snapshot(root)
+    actual = compare(home, baseline.isoformat(), comparison.isoformat())
+    assert actual["state"] == "compared", actual
+    for name, numerator, rate in (("baseline", 1, .2), ("comparison", 3, .6)):
+        sample = actual[name]
+        assert (sample["numerator"], sample["classified_unique_denominator"], sample["rate"]) == (numerator, 5, rate), actual
+    assert actual["percentage_point_change"] == 40 and actual["relative_change"] == 2, actual
+    assert actual["coverage"]["workload_comparability"] == "not_identifiable", actual
+    assert snapshot(root) == before, "Native compare changed retained Temper artifacts"
+    artifact_privacy(home, actual, fixture)
+
+    # An empty existing DB is damage a writer can initialize. The reader must leave it alone.
+    other_db = other / "plugin-data" / NAMESPACE / "temper.sqlite3"
+    other_db.write_bytes(b"")
+    before = snapshot(other_db.parent)
+    unavailable = compare(other, baseline.isoformat(), comparison.isoformat())
+    assert unavailable["state"] == "insufficient_evidence" and unavailable["reasons"] == {
+        "store": ["store_unavailable"],
+    }, unavailable
+    assert snapshot(other_db.parent) == before, "Native compare initialized damaged Temper evidence"
+    print("Native compare: exact observed fractions and deltas; intact and damaged stores unchanged")
+
+
 def main() -> None:
     from hermes_cli.version_info import get_version_info
 
@@ -224,6 +300,7 @@ def main() -> None:
         assert stock_results(fixture, "corrupt") == baseline
     assert report(other)["state"] == "unavailable" and other_db.read_bytes() == corrupt
     assert_report(report(home))
+    assert_native_compare(home, other, root, fixture)
 
     print(cli(home, "plugins", "disable", "temper"), end="")
     disabled = invoke(home, "temper", "status", "--json")
