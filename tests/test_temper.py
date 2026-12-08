@@ -109,6 +109,39 @@ class TemperTests(unittest.TestCase):
         flush(self.collector)
         self.assertEqual(count(self.collector.report(1)), 2)
 
+    def test_terminal_requires_a_structured_outcome(self):
+        foreground = {"output": "terminal_output_canary-01", "exit_code": 0, "error": None}
+        emit(self.collector, "zero", tool_name="terminal", status="ok", result=json.dumps(foreground))
+        emit(self.collector, "nonzero", tool_name="terminal", status="error",
+             result={**foreground, "exit_code": 1, "exit_code_meaning": "advisory-canary-01"})
+        emit(self.collector, "cancelled", tool_name="terminal", status="cancelled", result=None)
+        emit(self.collector, "blocked", tool_name="terminal", status="blocked", result=None)
+        # This label is valid in stored terminal facts, not a file-tool hook status.
+        emit(self.collector, "file-hook", status="nonzero")
+        emit(self.collector, "code-wrapper", tool_name="execute_code", status="ok", result={"status": "success"})
+        unknown = (
+            None,
+            "blocked: exit 1 (text-canary-01)",
+            {"exit_code": 0},
+            {**foreground, "exit_code": False},
+            {**foreground, "session_id": "background-id-canary-01"},
+            {**foreground, "status": "yielded_to_background", "exit_code": None},
+            {**foreground, "status": "pending_approval", "exit_code": -1, "error": ""},
+            {**foreground, "exit_code": 124, "error": "backend-error-canary-01"},
+            json.dumps({**foreground, "output": "x" * 100_000}),
+        )
+        for index, result in enumerate(unknown):
+            for _ in range(2):
+                emit(self.collector, f"unknown-{index}", tool_name="terminal", status="ok", result=result)
+        flush(self.collector)
+        actual = self.collector.report(1)
+        self.assertEqual({(row["tool_class"], row["outcome_class"], row["count"],
+                           row["classified_unique_denominator"]) for row in actual["patterns"]},
+                         {("terminal", outcome, 1, 4) for outcome in ("ok", "nonzero", "cancelled", "blocked")})
+        self.assertEqual(actual["exclusions"], {"unknown_outcome": len(unknown) + 1, "conflicting_identity": 0})
+        for bytes_ in (json.dumps(actual).encode(), *(p.read_bytes() for p in self.root.iterdir())):
+            self.assertNotIn(b"canary-01", bytes_)
+
     def test_skill_boolean_missing_is_distinct(self):
         for event in ({}, {"reused": True, "reuse_after_patch": False}):
             self.collector.on_skill_lifecycle(action="loaded", skill_name="skill-canary-01", **event)

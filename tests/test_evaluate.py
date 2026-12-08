@@ -53,13 +53,13 @@ class CompareEvidenceTests(unittest.TestCase):
         with patch.object(sys, "argv", ["hermes", "--reas", "low", "temper", "compare"]):
             register(context)
 
-    def query(self, baseline=None, comparison=None, *, tool="file_read"):
+    def query(self, baseline=None, comparison=None, *, tool="file_read", outcome="error"):
         now = datetime.combine(self.today, datetime.min.time(), timezone.utc)
         output = io.StringIO()
         with patch("temper.evaluate.datetime") as cli_clock, redirect_stdout(output):
             cli_clock.now.return_value = now
             args = self.parser.parse_args([
-                "compare", "--tool", tool, "--outcome", "error", "--json",
+                "compare", "--tool", tool, "--outcome", outcome, "--json",
                 "--baseline", *(baseline or self.baseline), "--comparison", *(comparison or self.comparison),
             ])
             self.assertEqual(self.handler(args), 0)
@@ -131,6 +131,23 @@ class CompareEvidenceTests(unittest.TestCase):
         self.assertIsNone(result["coverage"]["pending_evidence"])
         self.assertIsNone(result["percentage_point_change"])
         self.assertNotIn("relative_change", result)
+
+    def test_terminal_compare_uses_classified_deduplicated_terminal_replies(self):
+        producer = self.open_producer()
+        self.at(self.baseline[0])
+        reply = {"output": "", "exit_code": 1, "error": None}
+        for _ in range(2):
+            emit(producer, "nonzero", tool_name="terminal", result=reply)
+        emit(producer, "async", tool_name="terminal", status="ok",
+             result={**reply, "exit_code": 0, "session_id": "native-background-id"})
+        emit(producer, "other-tool")
+        flush(producer)
+
+        actual = self.query(tool="terminal", outcome="nonzero")
+        self.assertEqual(actual["state"], "insufficient_evidence")
+        sample = actual["baseline"]
+        self.assertEqual((sample["numerator"], sample["classified_unique_denominator"], sample["rate"]), (1, 1, 1))
+        self.assertEqual(sample["exclusions"]["unknown_outcome"], 1)
 
     def test_retention_and_coverage_are_distinct(self):
         producer = self.open_producer()
