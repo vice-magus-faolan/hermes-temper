@@ -16,7 +16,7 @@ hermes plugins doctor "$HERMES_HOME/plugins/temper" --ci
 hermes plugins enable temper
 ```
 
-Start a fresh Hermes process for that profile and perform ordinary `read_file` or `search_files` work. Then ask what Temper observed:
+Start a fresh Hermes process for that profile and perform ordinary `read_file`, `search_files`, or `terminal` work. Then ask what Temper observed:
 
 ```sh
 hermes temper status
@@ -24,11 +24,13 @@ hermes temper status --json
 hermes temper report --days 7 --json
 ```
 
-`status` distinguishes no retained evidence, collecting, known partial coverage, and unavailable storage. Reports cover 1–30 inclusive UTC calendar days and show their date boundaries. For each tool class, the denominator is distinct classified hook outcomes in the selected window, not all execution attempts. `coverage.total_native_attempts` is `null` because no complete native census is available. An observed failure count can help pick what to investigate; it does not identify identical retries or prove that failures were avoidable.
+`status` distinguishes no retained evidence, retained evidence (`collecting`, not a liveness check), known partial coverage, and unavailable storage. Reports cover 1–30 inclusive UTC calendar days and show their date boundaries. For each tool class, the denominator is distinct classified hook outcomes in the selected window, not all execution attempts. `coverage.total_native_attempts` is `null` because no complete native census is available. An observed failure count can help pick what to investigate; it does not identify identical retries or prove that failures were avoidable.
+
+For `terminal`, `ok` and `nonzero` mean a foreground reply reported zero or a nonzero exit. `nonzero` says nothing about cause or intent: a false test condition, an expected failed check, and a command failure can all report nonzero. Only explicit structured blocks and cancellations get those labels. Background starts (even with a reported zero), pending approval, error replies without a usable foreground exit, and missing or unrecognized results are unknown. Temper does not follow background processes or infer child outcomes from `execute_code` replies.
 
 ## Compare two windows
 
-In the same profile, choose two nonoverlapping ranges of UTC calendar dates, replacing these example dates with recent ones. Both endpoints are inclusive. Choose `file_read` or `file_search` and one of `ok`, `error`, `blocked`, or `cancelled`.
+In the same profile, choose two nonoverlapping ranges of UTC calendar dates, replacing these example dates with recent ones. Both endpoints are inclusive. Compare `file_read` or `file_search` for `ok`, `error`, `blocked`, or `cancelled`; compare `terminal` for `ok`, `nonzero`, `blocked`, or `cancelled`.
 
 ```sh
 hermes temper compare --tool file_read --outcome error \
@@ -43,7 +45,7 @@ This is a descriptive comparison of retained observations, not all native attemp
 
 ## What is retained
 
-- Temper listens to `post_tool_call` and `on_skill_lifecycle`. Native `ok` and `error` are heuristics for the pre-transform tool result; some refusals and agent-loop exits emit no post hook. Emitted `blocked` and `cancelled` statuses stay distinct. Empty, missing or oversized native IDs, conflicting observations, and unknown outcomes are excluded from classified denominators. A conflict attaches to the original retained observation, not a new attempt.
+- Temper listens to `post_tool_call` and `on_skill_lifecycle`. File tools use native `ok` and `error` hook heuristics; terminal uses the structured pre-transform reply as described above. Some refusals and agent-loop exits emit no post hook. Empty, missing or oversized native IDs, conflicting observations, and unknown outcomes are excluded from classified denominators. A conflict attaches to the original retained observation, not a new attempt.
 - Skill counts are best-effort notices for successful native create, patch, edit and active load events. A load can be a prompt-path reference, not evidence of effective application. Reuse and reuse after patch are native flags, not causal judgments. Views without a lifecycle notice are not counted, and notices have no skill identity or revision audit trail.
 - Only enumerated observations, UTC dates, counts, and profile-keyed digests of bounded native tool identities enter the store. The public report emits neither the digests nor arguments, results, error text, paths, names or native IDs. The owning profile is fixed at plugin registration. Temper rejects unexpected symlinks, hard links, ownership, permissions, sizes and journal modes in its namespace. It does not repair a corrupt store. This is not protection against a hostile process running under the same Unix account or in the same Hermes process.
 - A registration has a 256-entry queue; its observer performs no database or network I/O. One background writer applies a 20,000-call cap and 30-day retention. The database is capped at 4 MiB and its rollback journal has a separate size budget. SQLite waits up to 40 ms per busy operation, not a hard deadline on the operating system. Collection prunes expired evidence on write, not while idle; reads still exclude expired dates. Native unload and normal process exit attempt a short drain. Startup, queue pressure, lock contention, and interruption can lose evidence. Drops persisted by the writer are attributed to the UTC day they were recorded. Pending counters describe only the reporting process and can overlap the persisted view; do not add them. Zero recorded drops is not proof of completeness.

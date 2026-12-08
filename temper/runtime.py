@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import queue
 import sqlite3
@@ -28,8 +29,10 @@ MAX_DB_BYTES = PAGE_SIZE * MAX_PAGES
 MAX_JOURNAL_BYTES = 8 * 1024 * 1024
 BUSY_SECONDS = .040
 RETENTION_DAYS = 30
-TOOL_CLASSES = {"read_file": "file_read", "search_files": "file_search"}
-OUTCOMES = {"ok", "error", "blocked", "cancelled"}
+TOOL_CLASSES = {"read_file": "file_read", "search_files": "file_search", "terminal": "terminal"}
+_HOOK_OUTCOMES = {"ok", "error", "blocked", "cancelled"}
+OUTCOMES = _HOOK_OUTCOMES | {"nonzero"}
+_MAX_TERMINAL_RESULT_CHARS = 100_000  # Bound parsing at the pre-transform hook, before downstream result limits.
 SKILL_ACTIONS = {"created": "create", "patched": "patch", "edited": "edit", "loaded": "load"}
 IDENTITY_FIELDS = ("session_id", "turn_id", "tool_call_id")
 _STORE_ERRORS = (OSError, ValueError, sqlite3.Error)
@@ -85,6 +88,32 @@ def _digest(key: bytes, event: dict) -> bytes | None:
 
 def _flag(value: object) -> int:
     return int(value) if type(value) is bool else 2
+
+
+def _terminal_outcome(status: object, result: object) -> str | None:
+    # Stock dispatch explicitly emits these; its generic ok/error may describe
+    # a launch acknowledgement or an error envelope with no command outcome.
+    if type(status) is str and status in ("blocked", "cancelled"):
+        return status
+    if type(result) is str:
+        if len(result) > _MAX_TERMINAL_RESULT_CHARS:
+            return None
+        try:
+            result = json.loads(result)
+        except (ValueError, RecursionError):
+            return None
+    if type(result) is not dict:
+        return None
+    if result.get("status") == "blocked":
+        return "blocked"
+    # Background launches carry a session ID and can report zero before exit.
+    # Pending, yielded and error replies are not foreground exit results either.
+    if "session_id" in result or "status" in result or result.get("error", True) is not None:
+        return None
+    exit_code = result.get("exit_code")
+    if type(exit_code) is not int or type(result.get("output")) is not str:
+        return None
+    return "ok" if exit_code == 0 else "nonzero"
 
 
 def _check_mode(info: os.stat_result, mode: int, *, parent: bool = False) -> None:
@@ -306,7 +335,7 @@ class Collector:
             except queue.Full:
                 self._drop("queue_full")
 
-    def post_tool_call(self, *, tool_name=None, status=None, **event) -> None:
+    def post_tool_call(self, *, tool_name=None, status=None, result=None, **event) -> None:
         tool_class = TOOL_CLASSES.get(tool_name) if type(tool_name) is str and len(tool_name) <= 32 else None
         if tool_class is None or self._closed.is_set():
             return
@@ -319,7 +348,10 @@ class Collector:
         if digest is None:
             self._admit(DailyFact(day, "exclude", "identity"))
             return
-        outcome = status if type(status) is str and len(status) <= 16 and status in OUTCOMES else None
+        if tool_class == "terminal":
+            outcome = _terminal_outcome(status, result)
+        else:
+            outcome = status if type(status) is str and len(status) <= 16 and status in _HOOK_OUTCOMES else None
         self._admit(ToolFact(day, digest, tool_class, outcome))
 
     def on_skill_lifecycle(self, *, action=None, reused=None, reuse_after_patch=None, **_ignored) -> None:

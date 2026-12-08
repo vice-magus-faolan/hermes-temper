@@ -8,6 +8,7 @@ import json
 import math
 import os
 import platform
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -171,13 +172,13 @@ def timing(fixture: Path, scope: str) -> dict:
             "p95_ms": samples[math.ceil(.95 * len(samples)) - 1], "p99_ms": samples[98]}
 
 
-def artifact_privacy(home: Path, actual: dict, fixture: Path) -> Path:
+def artifact_privacy(home: Path, actual: dict, fixture: Path, *, extra_canaries: tuple[str, ...] = ()) -> Path:
     root = home / "plugin-data" / NAMESPACE
     assert (root / "temper.sqlite3").is_file(), root.name
     assert root.stat().st_mode & 0o777 == 0o700
     artifacts = list(root.iterdir())
     assert sum(file.stat().st_size for file in artifacts) <= 16 * 1024**2
-    secrets = tuple(value.encode() for value in (str(fixture), SKILL, BODY, SESSION, TURN, CALL_PREFIX))
+    secrets = tuple(value.encode() for value in (str(fixture), SKILL, BODY, SESSION, TURN, CALL_PREFIX, *extra_canaries))
     for file in artifacts:
         assert file.is_file() and file.stat().st_mode & 0o777 == 0o600, file.name
         assert not any(secret in file.read_bytes() for secret in secrets), file.name
@@ -248,10 +249,83 @@ def assert_native_compare(home: Path, other: Path, root: Path, fixture: Path) ->
     print("Native compare: exact observed fractions and deltas; intact and damaged stores unchanged")
 
 
+def terminal_producer(fixture: Path) -> None:
+    from hermes_cli.plugins import discover_plugins, iter_hook_callbacks
+    from terminal_backends.process_registry import process_registry
+
+    importlib.import_module("tools.terminal_tool")
+    discover_plugins()
+    for callback in iter_hook_callbacks("post_tool_call"):
+        if isinstance(callback, MethodType) and callback.__qualname__ == "Collector.post_tool_call":
+            collector = cast("Collector", callback.__self__)
+            assert collector._ready.wait(5) and collector._key is not None
+
+    def terminal(label: str, command: str, **options) -> str:
+        args = {"command": command, "workdir": str(fixture.parent), **options}
+        return dispatch("terminal", args, "terminal-fixture", CALL_PREFIX + "-terminal-" + label)
+
+    missing = shlex.quote(str(fixture.with_name("temperTerminalMissingCanary_41")))
+    marker = fixture.with_name("temperTerminalSideEffectCanary_72")
+    replies = (
+        terminal("ok", "printf '%.0s%s%s' temperTerminalCommandCanary_36 temperTerminal OutputCanary_64"),
+        terminal("failed", f"cat {missing}"),
+        terminal("expected", f"test -f {missing}"),
+        terminal("blocked", f"touch {shlex.quote(str(marker))}", workdir=str(fixture.parent) + ";invalid"),
+    )
+    assert terminal("failed", f"cat {missing}") == replies[1]  # same native IDs, once in the report
+    assert not marker.exists(), "native workdir guard let the command run"
+    started = json.loads(terminal("background", "true", background=True))
+    assert started.get("exit_code") == 0 and started.get("session_id"), started
+    complete = process_registry.wait(started["session_id"], timeout=5)
+    assert (complete["status"], complete.get("exit_code")) == ("exited", 0), complete
+    # Process exit exercises normal atexit draining; no test-only flush or explicit unload.
+    print(json.dumps([replies, started["session_id"]]))
+
+
+def terminal_run(home: Path, fixture: Path) -> tuple[list[str], str]:
+    result = subprocess.run((sys.executable, __file__, "--terminal-producer", str(fixture)),
+                            env={**os.environ, "HERMES_HOME": str(home), "TERMINAL_ENV": "local"},
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    replies, background_id = json.loads(result.stdout.splitlines()[-1])
+    return replies, background_id
+
+
+def assert_native_terminal(home: Path, base: Path, fixture: Path) -> None:
+    baseline, _ = terminal_run(base, fixture)
+    assert not (base / "plugin-data" / NAMESPACE).exists()
+    install(home)
+    enabled, background_id = terminal_run(home, fixture)
+    assert enabled == baseline, "Temper changed native terminal reply bytes"
+    ok, failed, expected, blocked = map(json.loads, enabled)
+    assert (ok["exit_code"], ok["output"]) == (0, "temperTerminalOutputCanary_64"), ok
+    assert failed["exit_code"] == 1 and "temperTerminalMissingCanary_41" in failed["output"], failed
+    assert expected["exit_code"] == 1 and expected.get("exit_code_meaning"), expected
+    assert blocked["status"] == "blocked" and blocked["error"], blocked
+
+    actual = report(home)  # Separate Hermes CLI, only after the short producer has exited.
+    patterns = {(row["tool_class"], row["outcome_class"]):
+                (row["count"], row["classified_unique_denominator"]) for row in actual["patterns"]}
+    assert patterns == {("terminal", "ok"): (1, 4), ("terminal", "nonzero"): (2, 4),
+                        ("terminal", "blocked"): (1, 4)}, actual
+    assert actual["state"] == "partial" and actual["coverage"]["total_native_attempts"] is None, actual
+    assert actual["exclusions"] == {"unknown_outcome": 1, "conflicting_identity": 0}, actual
+    assert not actual["drops"], actual
+    artifact_privacy(home, actual, fixture, extra_canaries=(
+        "temperTerminalCommandCanary_36", ok["output"], str(fixture.parent), "temperTerminalMissingCanary_41",
+        "temperTerminalSideEffectCanary_72", blocked["error"], background_id,
+    ))
+    print("Native terminal: unchanged foreground replies and workdir refusal; normal exit retained 4 classified "
+          "outcomes and 1 unknown background start, excluding replay and private payloads")
+
+
 def main() -> None:
     from hermes_cli.version_info import get_version_info
 
     assert os.getuid() == 65532 and get_version_info().base_version == "0.23.6"
+    if len(sys.argv) == 3 and sys.argv[1] == "--terminal-producer":
+        terminal_producer(Path(sys.argv[2]))
+        return
     stock_tools()
     home = Path(os.environ["HERMES_HOME"])
     base, other = home.with_name("baseline"), home.with_name("other")
@@ -301,6 +375,7 @@ def main() -> None:
     assert report(other)["state"] == "unavailable" and other_db.read_bytes() == corrupt
     assert_report(report(home))
     assert_native_compare(home, other, root, fixture)
+    assert_native_terminal(home.with_name("terminal"), base, fixture)
 
     print(cli(home, "plugins", "disable", "temper"), end="")
     disabled = invoke(home, "temper", "status", "--json")
