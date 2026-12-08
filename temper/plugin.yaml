@@ -1,0 +1,9 @@
+manifest_version: 1
+name: temper
+version: 0.1.0
+description: Profile-local, passive operational evidence for Hermes Agent
+author: jabez007
+license: GPL-3.0-or-later
+provides_hooks:
+  - post_tool_call
+  - on_skill_lifecycle
