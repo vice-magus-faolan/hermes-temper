@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import importlib
 import json
-import math
 import os
 import platform
 import shutil
@@ -16,8 +15,9 @@ import time
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import MethodType
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Callable, cast
 
 if TYPE_CHECKING:
     from temper.runtime import Collector
@@ -30,6 +30,9 @@ BODY = "temperFixtureBodyCanary_83"
 SESSION = "temperSessionCanary_17"
 TURN = "temperTurnCanary_67"
 CALL_PREFIX = "temperCallCanary_12"
+OBSERVATION_ORDER = (("off", "on"), ("on", "off"), ("on", "off"), ("off", "on"))
+WARMUPS, ORDINARY_CALLS, BURST_CALLS = 8, 120, 512
+OBSERVATION_RESULT = "Temper observation arm: "
 
 
 def invoke(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -153,22 +156,176 @@ def assert_report(actual: dict) -> None:
                        ("load", False, False): 1, ("load", True, True): 1}, actual
 
 
-def timing(fixture: Path, scope: str) -> dict:
+def timed_reads(paths: tuple[Path, ...], scope: str, calls: int) -> list[int]:
     from tools.calls import handle_function_call
 
     samples = []
-    for index in range(108):  # discard the first eight, equally in both conditions
+    for index in range(calls):
+        path = paths[index % len(paths)]
+        args = {"path": str(path)}
+        identity = f"{CALL_PREFIX}-{scope}-{index}"
         start = time.perf_counter_ns()
-        result = handle_function_call("read_file", {"path": str(fixture)},
-                                      task_id=f"bench-{scope}-{index}", session_id=SESSION,
-                                      turn_id=TURN, tool_call_id=f"bench-{index}")
-        elapsed = time.perf_counter_ns() - start
-        assert BODY in result
-        if index >= 8:
-            samples.append(elapsed / 1e6)
-    samples.sort()
-    return {"samples": len(samples), "p50_ms": samples[49],
-            "p95_ms": samples[math.ceil(.95 * len(samples)) - 1], "p99_ms": samples[98]}
+        result = handle_function_call("read_file", args, task_id=identity, session_id=SESSION,
+                                      turn_id=TURN, tool_call_id=identity)
+        samples.append(time.perf_counter_ns() - start)
+        if path == paths[0]:
+            assert BODY in result, result
+        else:
+            assert json.loads(result).get("error"), result
+    return samples
+
+
+def paired_latency(off: list[int], on: list[int]) -> dict:
+    """Summarize equal samples with nearest-rank percentiles and signed ms deltas."""
+    assert off and len(off) == len(on)
+    off, on = sorted(off), sorted(on)
+    summary = {}
+    for percentile in (50, 95, 99):
+        index = (percentile * len(off) + 99) // 100 - 1
+        summary[f"p{percentile}"] = {
+            "off_ms": off[index] / 1e6,
+            "on_ms": on[index] / 1e6,
+            "on_minus_off_ms": (on[index] - off[index]) / 1e6,
+        }
+    return {"samples_per_arm": len(off), **summary}
+
+
+def registered_collector() -> Collector | None:
+    from hermes_cli.plugins import get_plugin_manager
+
+    callbacks = [cb for cb in get_plugin_manager().iter_hook_callbacks("post_tool_call")
+                 if isinstance(cb, MethodType) and cb.__qualname__ == "Collector.post_tool_call"]
+    assert len(callbacks) <= 1, "multiple Temper collectors in one fixture profile"
+    return cast("Collector", callbacks[0].__self__) if callbacks else None
+
+
+def wait_for_observation(predicate: Callable[[], bool], failure: str) -> None:
+    deadline = time.monotonic() + 5
+    while not predicate():
+        assert time.monotonic() < deadline, failure
+        time.sleep(.01)
+
+
+def pending_drops(collector: Collector) -> dict:
+    with collector._drop_lock:
+        return dict(collector._drops)
+
+
+def captured_reads(collector: Collector) -> dict:
+    wait_for_observation(lambda: not collector._queue.unfinished_tasks and not pending_drops(collector),
+                         "Temper did not drain accepted benchmark facts and losses")
+    actual = collector.report(7)
+    assert actual["state"] in ("collecting", "partial"), actual
+    assert not actual["local_pending_facts"] and not actual["local_pending_drops"], actual
+    return {"retained": {row["outcome_class"]: row["count"] for row in actual["patterns"]},
+            "drops": actual["drops"], "exclusions": actual["exclusions"]}
+
+
+def sqlite_bytes(db: Path) -> dict[str, int]:
+    sizes = {}
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        path = db.with_name(db.name + suffix)
+        sizes[path.name] = path.stat().st_size if path.exists() else 0
+    return {**sizes, "total": sum(sizes.values())}
+
+
+def timed_burst(home: Path, fixture: Path, collector: Collector | None) -> tuple[list[int], dict]:
+    db = home / "plugin-data" / NAMESPACE / "temper.sqlite3"
+    # Same held-write-lock procedure in both arms; off has no Temper database to contend with.
+    lock_db = db if collector else home / "burst-control.sqlite3"
+    with closing(sqlite3.connect(lock_db, isolation_level=None)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        try:
+            samples = timed_reads((fixture,), "burst", BURST_CALLS)
+            if collector:
+                wait_for_observation(lambda: pending_drops(collector).get("write", 0) > 0,
+                                     "native burst did not reach a contended Temper writer")
+            locked = sqlite_bytes(db)
+        finally:
+            blocker.execute("ROLLBACK")
+    return samples, locked
+
+
+def check_burst(collector: Collector, before: dict, fixture: Path) -> dict:
+    after = captured_reads(collector)
+    retained = after["retained"]["ok"] - before["retained"]["ok"]
+    drops = after["drops"]  # all counters were zero before the burst lock
+    assert drops.get("write", 0) > 0 and not any(after["exclusions"].values()), after
+    assert retained + sum(drops.values()) == BURST_CALLS, (retained, after)
+    timed_reads((fixture,), "recovery", 1)
+    recovered = captured_reads(collector)
+    assert recovered["retained"] == {**after["retained"], "ok": after["retained"]["ok"] + 1}, recovered
+    assert recovered["drops"] == drops and recovered["exclusions"] == after["exclusions"], recovered
+    return {"retained": retained, "drops": drops, "exclusions": after["exclusions"], "recovery_reads_retained": 1}
+
+
+def observation_arm(home: Path, fixture: Path, condition: str) -> dict:
+    stock_tools()
+    db = home / "plugin-data" / NAMESPACE / "temper.sqlite3"
+    inputs = (fixture, fixture.with_name("file-not-present-39.txt"))
+    with native_profile(home):
+        collector = registered_collector()
+        assert (collector is not None) == (condition == "on"), "Temper registration did not match arm"
+        if collector:
+            assert collector._ready.wait(5) and collector._key is not None, "Temper writer did not start"
+        timed_reads(inputs, "ordinary-warmup", WARMUPS)
+        ordinary = timed_reads(inputs, "ordinary", ORDINARY_CALLS)
+        timed_reads((fixture,), "burst-warmup", WARMUPS)
+        before = captured_reads(collector) if collector else None
+        if before is not None:
+            per_outcome = (WARMUPS + ORDINARY_CALLS) // 2
+            assert before["retained"] == {"ok": per_outcome + WARMUPS, "error": per_outcome}, before
+            assert not before["drops"] and not any(before["exclusions"].values()), before
+        burst, locked = timed_burst(home, fixture, collector)
+        if collector:
+            assert before is not None
+            pressure = check_burst(collector, before, fixture)
+        else:
+            timed_reads((fixture,), "recovery", 1)
+            pressure = None
+    if condition == "off":
+        assert not db.parent.exists(), "disabled arm created a Temper store"
+    return {"ordinary": ordinary, "burst": burst, "offered_before_burst": 2 * WARMUPS + ORDINARY_CALLS,
+            "capture_before_burst": before, "burst_capture": pressure,
+            "sqlite_bytes": {"under_lock_after_burst": locked, "after_unload": sqlite_bytes(db)}}
+
+
+def run_observation_arm(directory: Path, fixture: Path, condition: str) -> dict:
+    home = directory / "hermes"
+    shutil.copytree(CANDIDATE, home / "plugins" / "temper")
+    # Identical clean profile layout and installed bytes; only native opt-in differs.
+    enabled = "[temper]" if condition == "on" else "[]"
+    (home / "config.yaml").write_text(f"plugins:\n  enabled: {enabled}\n")
+    scratch = directory / "tmp"
+    scratch.mkdir()
+    env = {**os.environ, "HOME": str(directory), "HERMES_HOME": str(home),
+           "XDG_CACHE_HOME": str(directory / "cache"), "TMPDIR": str(scratch)}
+    result = subprocess.run((sys.executable, __file__, "--observation-arm", condition, str(fixture)),
+                            env=env, capture_output=True, text=True, timeout=60)
+    lines = [line.removeprefix(OBSERVATION_RESULT) for line in result.stdout.splitlines()
+             if line.startswith(OBSERVATION_RESULT)]
+    assert result.returncode == 0 and len(lines) == 1, (directory.name, condition, result)
+    return json.loads(lines[0])
+
+
+def observation_timing(fixture: Path) -> None:
+    print(json.dumps({"benchmark": "Temper observation", "runner": platform.platform(),
+                      "python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "uid": os.getuid(),
+                      "producer": "stock v0.23.6 tools.calls.handle_function_call (read_file)",
+                      "ordinary": "alternating tiny present file and absent file", "burst": "present file, held write lock",
+                      "order": OBSERVATION_ORDER, "pairs": len(OBSERVATION_ORDER), "warmups_per_workload_arm": WARMUPS,
+                      "measure": "dispatch entry to return", "callback_own_time": "unmeasured"}), flush=True)
+    with TemporaryDirectory(prefix="observe-", dir=fixture.parent.parent) as directory:
+        for pair, order in enumerate(OBSERVATION_ORDER, 1):
+            arm_dirs = {condition: Path(directory) / f"{pair}-{position}" for position, condition in enumerate(order, 1)}
+            arms = {condition: run_observation_arm(arm_dirs[condition], fixture, condition) for condition in order}
+            latency = {name: paired_latency(arms["off"].pop(name), arms["on"].pop(name))
+                       for name in ("ordinary", "burst")}
+            print(json.dumps({"observation_pair": pair, "order": order, "latency": latency, "arms": arms}), flush=True)
+            if pair == len(OBSERVATION_ORDER):
+                # Keep the public CLI recurrence check outside all timed arms.
+                actual = report(arm_dirs["on"] / "hermes")
+                assert any(p["count"] > 1 for p in actual["patterns"] if p["outcome_class"] == "ok"), actual
 
 
 def artifact_privacy(home: Path, actual: dict, fixture: Path) -> Path:
@@ -192,12 +349,9 @@ def stock_tools() -> None:
 
 
 def stock_compare_facts(fixture: Path, baseline: date, comparison: date) -> None:
-    from hermes_cli.plugins import get_plugin_manager
-
     # Set only Temper's fixture clock. Hermes discovery, registration, and the tool producer are stock.
-    callback = next(cb for cb in get_plugin_manager().iter_hook_callbacks("post_tool_call")
-                    if isinstance(cb, MethodType) and cb.__qualname__ == "Collector.post_tool_call")
-    collector = cast("Collector", callback.__self__)
+    collector = registered_collector()
+    assert collector is not None
     assert collector._ready.wait(5) and collector._key is not None, "Temper writer did not start"
     missing = fixture.with_name("file-not-present-39.txt")
     for day, errors in ((baseline, 1), (comparison, 3)):
@@ -262,7 +416,6 @@ def main() -> None:
     fixture.write_text(BODY + "\n")
     with native_profile(base):
         baseline = stock_results(fixture, "baseline")
-        without = timing(fixture, "off")
     install(home, diagnostics=True)
     install(other)
     # Two live managers, with identical native IDs. Switching native home must not
@@ -280,11 +433,6 @@ def main() -> None:
     native_skill = next((home / "skills").rglob(f"{SKILL}/SKILL.md"))
     skill_bytes = native_skill.read_bytes()
     assert b"Revised example." in skill_bytes and b"Must not be written." not in skill_bytes
-    with native_profile(other):
-        with_plugin = timing(fixture, "on")
-    assert any(p["count"] > 1 for p in report(other)["patterns"] if p["outcome_class"] == "ok")
-    print(json.dumps({"runner": platform.platform(), "uid": os.getuid(), "without_temper": without,
-                      "with_temper": with_plugin, "workload": "stock file read, warmed, same input"}))
 
     # Native results are unchanged during genuine SQLite contention and damage.
     other_db = other / "plugin-data" / NAMESPACE / "temper.sqlite3"
@@ -311,7 +459,13 @@ def main() -> None:
     assert not root.exists() and native_skill.read_bytes() == skill_bytes
     print("Native assertions: exact recurrence denominators, unchanged returns, skill mutation/reuse/lock, "
           "multiplexed profile isolation, fail-open corruption, artifact privacy, disable, uninstall and purge")
+    observation_timing(fixture)
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--observation-arm"]:
+        _, _, condition, fixture_arg = sys.argv
+        arm = observation_arm(Path(os.environ["HERMES_HOME"]), Path(fixture_arg), condition)
+        print(OBSERVATION_RESULT + json.dumps(arm))
+    else:
+        main()
