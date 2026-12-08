@@ -58,7 +58,7 @@ This is a descriptive comparison of retained observations, not all native attemp
 
 ## Verify
 
-See the [pinned stock verification workflow](.github/workflows/verify.yml) on the candidate. It bakes the official Hermes lock, then exercises native validation, Doctor, stock direct dispatch and a single `AIAgent.run_conversation` turn as an unprivileged user in a network-denied container. The turn uses the pinned Hermes test provider on loopback, not a live model. The log reports paired dispatch timings, capture and storage snapshots; see [how to read the observation benchmark](docs/phase-0.md#reading-the-hosted-observation-benchmark). To verify a committed checkout on a Docker host with available space, run:
+See the [pinned stock verification workflow](.github/workflows/verify.yml) on the candidate. It bakes the official Hermes lock, then exercises native validation, Doctor, stock direct dispatch, an `AIAgent.run_conversation` turn and a native Kanban card as an unprivileged user in a network-denied container. The two turns use the pinned Hermes test provider on loopback, not a live model. The log reports paired dispatch timings, capture and storage snapshots; see [how to read the observation benchmark](docs/phase-0.md#reading-the-hosted-observation-benchmark). To verify a committed checkout on a Docker host with available space, run:
 
 ```sh
 TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh
@@ -66,7 +66,11 @@ TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh
 
 In that log, `native_model_turn` compares the real tool replies with Temper off and on, then shows the enabled arm's `temper report --json` read by a separate process after the agent exits. The provider verifies one present-file reply and one missing-file reply with distinct call IDs. Its counts describe this fixture only. They do not count duplicate hook callbacks or account for work Temper cannot see. The direct-dispatch terminal fixture separately checks replay.
 
-Hermes safe-worker mode suppresses plugin hooks: an empty report there is not an absence of tool activity. The scripted turn does not exercise an interactive terminal, gateway, cron, normal or safe-worker Kanban, subagents, paid/live models, Hindsight, Waypoint, or later Hermes releases. See the [Phase 0 charter](docs/phase-0.md) for the design and deferred work.
+`native_kanban_worker` uses a fresh board and profile. The stock dispatcher submits the card to the profile owner, and a separate managed worker performs the two file reads and completes the card. The verifier matches the provider's tool replies by call ID to that completed attempt, then runs `temper report --json` after the worker and its submitter have exited. The admission records a Kanban source and a CLI policy platform; this is not an interactive CLI turn. The completion call is outside Temper's tool allowlist, not a dropped observation. Missing retained facts do not invalidate the native replies or task completion. Neither duplicate hook callbacks nor total native work are measured.
+
+If the dispatch or worker fails, `native_kanban_failure` shows the failed stage, recognized native exit or refusal codes, and separate counts from the board and the loopback provider. An owner admission does not mean the provider received a request; a recorded provider POST can still be rejected before a scripted reply is selected. An unreadable board ledger is reported as unknown, not empty. The failure line contains no logs, credentials, task identifiers, or tool payloads.
+
+The pinned Kanban admission does not accept a safe-mode setting. The verifier therefore has no safe Kanban tool replies, worker exit, or retained counts to compare. The pinned safe-worker policy suppresses plugin hooks on the ordinary synchronous tool path; an empty report would not mean no tool ran. These fixtures do not cover fault-dependent drain, interactive CLI or messaging gateway turns, cron, subagents, paid/live models, Hindsight, Waypoint, or later Hermes releases. See the [Phase 0 charter](docs/phase-0.md) for the design and deferred work.
 
 ## License and credit
 
