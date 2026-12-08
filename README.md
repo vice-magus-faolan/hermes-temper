@@ -26,6 +26,21 @@ hermes temper report --days 7 --json
 
 `status` distinguishes no retained evidence, collecting, known partial coverage, and unavailable storage. Reports cover 1–30 inclusive UTC calendar days and show their date boundaries. For each tool class, the denominator is distinct classified hook outcomes in the selected window, not all execution attempts. `coverage.total_native_attempts` is `null` because no complete native census is available. An observed failure count can help pick what to investigate; it does not identify identical retries or prove that failures were avoidable.
 
+## Compare two windows
+
+In the same profile, choose two nonoverlapping ranges of UTC calendar dates, replacing these example dates with recent ones. Both endpoints are inclusive. Choose `file_read` or `file_search` and one of `ok`, `error`, `blocked`, or `cancelled`.
+
+```sh
+hermes temper compare --tool file_read --outcome error \
+  --baseline 2026-12-01 2026-12-02 --comparison 2026-12-03 2026-12-04 --json
+```
+
+Each window shows the selected outcome count, the distinct classified attempts for that tool, and their ratio (`rate`, from 0 to 1). The changes are comparison minus baseline: `percentage_point_change` is in percentage points, and `relative_change` is a fraction (for example `0.5` means a 50% increase). Relative change is omitted if the baseline rate is zero or the comparison is insufficient. An unread window has null counts, not zero counts.
+
+Temper reads both windows from one snapshot without creating or repairing its store. It withholds changes when either window has fewer than five classified attempts, contains the current unfinished UTC day, lies outside the 30-day retention range, has known evidence gaps, or cannot be read. Five is a small-sample floor, not a statistical test or a guarantee of comparable workloads. Unknown outcomes are shown for the selected tool. Conflicts, missing identities and persisted drops can affect either tool, so the comparison treats those window-wide counts conservatively. Compare does not sample any writer's pending counters; those are unknown, not zero or added to the persisted drops.
+
+This is a descriptive comparison of retained observations, not all native attempts. Dates alone cannot establish comparable workloads, model or environment, the effect of an intervention, or whether a skill was applied effectively. Even with no recorded gaps, Temper cannot establish completeness or causality.
+
 ## What is retained
 
 - Temper listens to `post_tool_call` and `on_skill_lifecycle`. Native `ok` and `error` are heuristics for the pre-transform tool result; some refusals and agent-loop exits emit no post hook. Emitted `blocked` and `cancelled` statuses stay distinct. Empty, missing or oversized native IDs, conflicting observations, and unknown outcomes are excluded from classified denominators. A conflict attaches to the original retained observation, not a new attempt.
