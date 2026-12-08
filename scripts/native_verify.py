@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise the actual pinned Hermes plugin and stock dispatch, without a model."""
+"""Exercise pinned Hermes with stock dispatch and a scripted loopback turn."""
 from __future__ import annotations
 
 import importlib
@@ -34,23 +34,26 @@ CALL_PREFIX = "temperCallCanary_12"
 OBSERVATION_ORDER = (("off", "on"), ("on", "off"), ("on", "off"), ("off", "on"))
 WARMUPS, ORDINARY_CALLS, BURST_CALLS = 8, 120, 512
 OBSERVATION_RESULT = "Temper observation arm: "
+TURN_REPLY = "TEMPER-FIXTURE-TURN-COMPLETE"
+TURN_KEY = "temper-loopback-fixture"
+TURN_CALL_IDS = ("call_fake_1", "call_fake_2")  # Pinned fake allocates IDs per server.
 
 
-def invoke(home: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run((*HERMES, *args), env={**os.environ, "HERMES_HOME": str(home)},
-                          capture_output=True, text=True, timeout=60)
+def invoke(home: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    child_env = {**(os.environ if env is None else env), "HERMES_HOME": str(home)}
+    return subprocess.run((*HERMES, *args), env=child_env, capture_output=True, text=True, timeout=60)
 
 
-def cli(home: Path, *args: str) -> str:
-    result = invoke(home, *args)
+def cli(home: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    result = invoke(home, *args, env=env)
     if result.returncode:
         raise AssertionError(f"Hermes {args} exited {result.returncode}\n{result.stdout}\n{result.stderr}")
     return result.stdout
 
 
-def report(home: Path) -> dict:
+def report(home: Path, *, env: dict[str, str] | None = None) -> dict:
     # A single JSON value is part of the public CLI contract.
-    return json.loads(cli(home, "temper", "report", "--days", "7", "--json"))
+    return json.loads(cli(home, "temper", "report", "--days", "7", "--json", env=env))
 
 
 def compare(home: Path, baseline: str, comparison: str) -> dict:
@@ -473,12 +476,120 @@ def assert_native_terminal(home: Path, base: Path, fixture: Path) -> None:
           "outcomes and 1 unknown background start, excluding replay and private payloads")
 
 
+def model_turn_producer(base_url: str) -> None:
+    from persistence_assembly import open_persistence, profile_scope
+    from run_agent import AIAgent
+    from tests.fakes.fake_llm_provider import MODEL_ID
+
+    # Use the stock in-process session pattern from tests/e2e/core/history/_helpers.py.
+    # Agent setup discovers plugins normally. The child exits without touching Temper's writer.
+    with closing(open_persistence(profile_scope())) as persistence, closing(AIAgent(
+        provider="custom", base_url=base_url, api_key=TURN_KEY, model=MODEL_ID,
+        persistence=persistence, platform="cli", enabled_toolsets=["file"], quiet_mode=True,
+        max_iterations=5, skip_background_review=True,
+    )) as agent:
+        result = agent.run_conversation("Read the two disposable fixture paths requested by the script.")
+        assert result["final_response"] == TURN_REPLY and not result.get("failed") and not result.get("interrupted"), (
+            "stock agent did not finish the scripted turn"
+        )
+
+
+def run_model_turn(directory: Path, paths: tuple[Path, Path], *, enabled: bool) -> tuple[dict, tuple[str, ...]]:
+    from tests.fakes.fake_llm_provider import FakeLLMServer, Response, Text, ToolCall, write_hermes_home
+
+    home = directory / ".hermes"
+    scratch = directory / "tmp"
+    scratch.mkdir(parents=True)
+    # No inherited credentials, proxies, profile/worker markers or bypasses.
+    env = {name: os.environ[name] for name in ("PATH", "PYTHONPATH", "HERMES_RUNTIME_DIR")}
+    env.update(HOME=str(directory), HERMES_HOME=str(home), TMPDIR=str(scratch),
+               XDG_CACHE_HOME=str(directory / "cache"), PYTHONDONTWRITEBYTECODE="1")
+    args = [{"path": str(path)} for path in paths]
+    script: list[Response] = [ToolCall("read_file", arguments) for arguments in args]
+    script.append(Text(TURN_REPLY))
+    with FakeLLMServer(script, api_key=TURN_KEY) as provider:
+        write_hermes_home(home, provider.base_url, api_key=TURN_KEY, extra_config="updates:\n  check: false\n")
+        shutil.copytree(CANDIDATE, home / "plugins" / "temper")
+        if enabled:
+            print(cli(home, "plugins", "enable", "temper", env=env), end="")
+        child = subprocess.run((sys.executable, str(Path(__file__).resolve()), "--model-turn-producer", provider.base_url),
+                               cwd=directory, env=env, capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, f"stock model turn exited {child.returncode}\n{child.stderr[-2000:]}"
+
+    # Count responses actually served, not entries in the script or repeated history in each request.
+    requests = [record for record in provider.requests if record["kind"] == "main"]
+    assert [record.get("response") for record in requests] == ["ToolCall", "ToolCall", "Text"], (
+        "provider did not serve exactly two call responses and a final answer"
+    )
+    histories = [record["body"]["messages"] for record in requests]
+    offered = {tool["function"]["name"] for tool in requests[0]["body"]["tools"]}
+    assert "read_file" in offered, "stock agent did not offer read_file"
+    results = [[message for message in history if message["role"] == "tool"] for history in histories]
+    assert [tuple(message["tool_call_id"] for message in batch) for batch in results] == [
+        (), TURN_CALL_IDS[:1], TURN_CALL_IDS,
+    ], "provider did not receive both tool results in sequence with the original call IDs"
+    calls = [call for message in histories[-1] if message["role"] == "assistant"
+             for call in message.get("tool_calls") or ()]
+    assert [(call["id"], call["function"]["name"], json.loads(call["function"]["arguments"])) for call in calls] == [
+        (call_id, "read_file", arguments) for call_id, arguments in zip(TURN_CALL_IDS, args, strict=True)
+    ], "stock agent did not relay exactly the scripted read calls"
+    replies = tuple(message["content"] for message in results[-1])
+    found, missing = map(json.loads, replies)
+    assert BODY in found.get("content", "") and not found.get("error"), "present file returned no canary"
+    assert missing.get("not_found") is True and missing.get("error") == f"File not found: {paths[1]}", (
+        "absent file did not return a native not-found error"
+    )
+
+    store = home / "plugin-data" / NAMESPACE
+    summary = {
+        "main_model_requests": len(requests),
+        "requested_tool_calls": sum(record["response"] == "ToolCall" for record in requests),  # one call per response
+        "returned_file_reads": {"total": len(replies), "ok": 1, "not_found": 1},
+        "distinct_returned_call_ids": len({message["tool_call_id"] for message in results[-1]}),
+        "producer_exit": child.returncode,
+        "temper_store_present_before_report": store.exists(),
+    }
+    db_present = (store / "temper.sqlite3").is_file()
+    actual = report(home, env=env) if enabled else None
+    if actual is not None and db_present:
+        artifact_privacy(home, actual, paths[0], extra_canaries=(str(paths[1]), *TURN_CALL_IDS, TURN_KEY))
+    summary["report"] = actual
+    return summary, replies
+
+
+def assert_native_model_turn(fixture: Path) -> None:
+    paths = (fixture, fixture.with_name("temperTurnMissingCanary_35.txt"))
+    assert not paths[1].exists()
+    with TemporaryDirectory(prefix="model-turn-", dir=fixture.parent.parent) as directory:
+        off, off_replies = run_model_turn(Path(directory) / "off", paths, enabled=False)
+        on, on_replies = run_model_turn(Path(directory) / "on", paths, enabled=True)
+        actual = on["report"]  # Separate stock CLI, only after the agent exited normally.
+        # Preserve the observed aggregate even when it exposes a coverage gap. Neither
+        # the wire ledger nor Temper counts duplicate callbacks for this producer.
+        print(json.dumps({"fixture": "native_model_turn", "surface": "AIAgent.run_conversation",
+                          "provider": "scripted_loopback", "captured_at_utc": datetime.now(timezone.utc).isoformat(),
+                          "replies_identical": on_replies == off_replies, "duplicate_hook_callbacks": None,
+                          "off": off, "on": on}, sort_keys=True), flush=True)
+        assert not off["temper_store_present_before_report"], "disabled arm created a Temper store"
+        assert on["temper_store_present_before_report"], "enabled producer exited without a Temper store"
+        assert on_replies == off_replies, "Temper changed the native tool replies sent back to the provider"
+        patterns = {(row["tool_class"], row["outcome_class"]):
+                    (row["count"], row["classified_unique_denominator"]) for row in actual["patterns"]}
+        assert patterns == {("file_read", "ok"): (1, 2), ("file_read", "error"): (1, 2)}, actual
+        assert actual["schema_version"] == 1 and actual["state"] == "collecting", actual
+        assert actual["coverage"]["total_native_attempts"] is None and not actual["skills"], actual
+        assert not any(actual["exclusions"].values()) and not actual["drops"], actual
+
+
 def main() -> None:
     from hermes_cli.version_info import get_version_info
 
     assert os.getuid() == 65532 and get_version_info().base_version == "0.23.6"
     if len(sys.argv) == 3 and sys.argv[1] == "--terminal-producer":
         terminal_producer(Path(sys.argv[2]))
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--model-turn-producer":
+        model_turn_producer(sys.argv[2])
         return
     stock_tools()
     home = Path(os.environ["HERMES_HOME"])
@@ -535,6 +646,7 @@ def main() -> None:
     print("Native assertions: exact recurrence denominators, unchanged returns, skill mutation/reuse/lock, "
           "multiplexed profile isolation, fail-open corruption, artifact privacy, disable, uninstall and purge")
     observation_timing(fixture)
+    assert_native_model_turn(fixture)
 
 
 if __name__ == "__main__":

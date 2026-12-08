@@ -58,13 +58,15 @@ This is a descriptive comparison of retained observations, not all native attemp
 
 ## Verify
 
-See the [pinned stock verification workflow](.github/workflows/verify.yml) on the candidate. It bakes the official Hermes lock, then exercises native validation, Doctor, stock direct dispatch and the CLI with no model provider as an unprivileged user in a network-denied container. Its log reports paired dispatch timings, capture and storage snapshots; see [how to read the observation benchmark](docs/phase-0.md#reading-the-hosted-observation-benchmark). To verify a committed checkout on a Docker host with available space, run:
+See the [pinned stock verification workflow](.github/workflows/verify.yml) on the candidate. It bakes the official Hermes lock, then exercises native validation, Doctor, stock direct dispatch and a single `AIAgent.run_conversation` turn as an unprivileged user in a network-denied container. The turn uses the pinned Hermes test provider on loopback, not a live model. The log reports paired dispatch timings, capture and storage snapshots; see [how to read the observation benchmark](docs/phase-0.md#reading-the-hosted-observation-benchmark). To verify a committed checkout on a Docker host with available space, run:
 
 ```sh
 TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh
 ```
 
-Hermes safe-worker mode suppresses plugin hooks: an empty report there is not an absence of tool activity. This fixture does not establish compatibility with full model-driven conversations, gateway, cron, Kanban, subagents, live providers, Hindsight, other plugins, or later Hermes releases. See the [Phase 0 charter](docs/phase-0.md) for the design and deferred work.
+In that log, `native_model_turn` compares the real tool replies with Temper off and on, then shows the enabled arm's `temper report --json` read by a separate process after the agent exits. The provider verifies one present-file reply and one missing-file reply with distinct call IDs. Its counts describe this fixture only. They do not count duplicate hook callbacks or account for work Temper cannot see. The direct-dispatch terminal fixture separately checks replay.
+
+Hermes safe-worker mode suppresses plugin hooks: an empty report there is not an absence of tool activity. The scripted turn does not exercise an interactive terminal, gateway, cron, normal or safe-worker Kanban, subagents, paid/live models, Hindsight, Waypoint, or later Hermes releases. See the [Phase 0 charter](docs/phase-0.md) for the design and deferred work.
 
 ## License and credit
 
