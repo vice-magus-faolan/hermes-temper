@@ -64,7 +64,16 @@ See the [pinned stock verification workflow](.github/workflows/verify.yml) on th
 TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh
 ```
 
-In that log, `native_model_turn` compares the real tool replies with Temper off and on, then shows the enabled arm's `temper report --json` read by a separate process after the agent exits. The provider verifies one present-file reply and one missing-file reply with distinct call IDs. Its counts describe this fixture only. They do not count duplicate hook callbacks or account for work Temper cannot see. The direct-dispatch terminal fixture separately checks replay.
+For feedback before committing, run the same containerized unit suite on your working files instead:
+
+```sh
+TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh --unit
+TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh --unit test_compare_cli_accepts_explicit_windows
+```
+
+Run from the checkout root on a Linux Docker host with Python 3 (used only to stage inputs). The optional selector is a Python `unittest -k` name substring, or a quoted glob. No matching tests is a failure. This mode uses current working bytes of Git-indexed files under `temper/` and `tests/`, plus the verifier's Python helpers and Dockerfile. Stage new files to include them; tracked deletions stay deleted. Other untracked or ignored files are not copied, and symlinks are refused. It does not change the index or commit anything. The first run may need the full pinned image build; later runs reuse Docker layers. The verifier prints the base HEAD and the image ID that actually ran. A unit pass skips native version, validation, Doctor, dispatch, model-turn and Kanban verification; the no-argument command and hosted `verify` still run those checks against committed HEAD.
+
+In the full verification log, `native_model_turn` compares the real tool replies with Temper off and on, then shows the enabled arm's `temper report --json` read by a separate process after the agent exits. The provider verifies one present-file reply and one missing-file reply with distinct call IDs. Its counts describe this fixture only. They do not count duplicate hook callbacks or account for work Temper cannot see. The direct-dispatch terminal fixture separately checks replay.
 
 `native_kanban_worker` uses a fresh board and profile. The stock dispatcher submits the card to the profile owner, and a separate managed worker performs the two file reads and completes the card. The verifier matches the provider's tool replies by call ID to that completed attempt, then runs `temper report --json` after the worker and its submitter have exited. The admission records a Kanban source and a CLI policy platform; this is not an interactive CLI turn. The completion call is outside Temper's tool allowlist, not a dropped observation. Missing retained facts do not invalidate the native replies or task completion. Neither duplicate hook callbacks nor total native work are measured.
 
