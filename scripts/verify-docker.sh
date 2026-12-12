@@ -6,6 +6,7 @@ usage() {
     printf 'Usage: bash scripts/verify-docker.sh [--unit [test-name-pattern]]\n'
     printf 'No arguments: full pinned-stock verification of committed HEAD.\n'
     printf '%s\n' '--unit: unit tests only, using indexed files with current working bytes.'
+    printf '%s\n' 'Reuses the local stock verifier image, or set TEMPER_UNIT_IMAGE to a trusted local sha256 image ID.'
 }
 
 unit=false
@@ -63,28 +64,58 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Never mount the checkout. Both modes bake their snapshot into the image.
-head=$(git rev-parse --verify HEAD)
-run_args=()
-if "$unit"; then
-    printf 'Testing working inputs at base HEAD %s (unit tests only; native checks skipped)\n' "$head"
+docker_args=(--rm --pull=never --name "$name" --label "$label" --network none --read-only
+    --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges
+    --tmpfs /scratch:rw,nosuid,nodev,noexec,size=64m,mode=1777)
+
+run_unit() {
+    local image_ref=${TEMPER_UNIT_IMAGE:-$image} info snapshot=$stage/inputs
+    if [[ -n ${TEMPER_UNIT_IMAGE:-} && ! $image_ref =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        printf 'TEMPER_UNIT_IMAGE must be a full local sha256 image ID.\n' >&2
+        return 2
+    fi
+    # Docker's --mount argument is a CSV record.
+    if [[ $snapshot != /* || $snapshot == *,* || $snapshot == *\"* || $snapshot == *$'\n'* ]]; then
+        printf 'Unit verification needs an absolute scratch path without commas, double quotes or newlines.\n' >&2
+        return 2
+    fi
+    if ! info=$(docker image inspect --format '{{.Id}}{{with index .Config "Volumes"}} volumes{{end}}' "$image_ref"); then
+        printf 'No usable local unit image: %s. Select a compatible local image or run the full verifier to build one.\n' "$image_ref" >&2
+        return 1
+    fi
+    if [[ ! $info =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        printf 'Unit verification requires a local image with no declared volumes.\n' >&2
+        return 1
+    fi
+    local unit_image=$info
+
+    printf 'Testing indexed working inputs at base HEAD %s (unit tests only; native checks skipped)\n' "$head"
     if (( ${#unit_args[@]} )); then printf 'Test name filter: %q\n' "${unit_args[1]}"; fi
-    # The private stage root stays mode 0700; normalize the context below it
-    # so Docker COPY stays readable to the non-root runner under a private umask.
-    (umask 022; python3 -I scripts/stage_unit_candidate.py "$stage")
-    run_args=(python -m unittest discover -s tests -v "${unit_args[@]}")
-    # The unit runner needs writable scratch, not the native verifier's Hermes home setup.
-    unit_env=(--env TMPDIR=/scratch)
-else
-    printf 'Testing committed checkout %s\n' "$head"
-    git -c tar.umask=0022 archive "$head" | tar -x -C "$stage"
-    unit_env=()
+    # Only this readable child is mounted; its parent remains private (0700).
+    mkdir -m 755 -- "$snapshot"
+    (umask 022; python3 -I scripts/stage_unit_candidate.py "$snapshot")
+    printf 'Running image %s\n' "$unit_image"
+    # Mask any image-baked checkout. Keep only the snapshot and stock Hermes source
+    # on PYTHONPATH; the CLI comparison tests use the pinned Hermes parser.
+    docker run "${docker_args[@]}" --mount "type=bind,source=$snapshot,target=/candidate,readonly" \
+        --workdir /candidate --entrypoint python \
+        --env PATH=/opt/runtime/bin:/usr/local/bin:/usr/bin:/bin --env PYTHONPATH=/candidate:/opt/hermes \
+        --env HOME=/scratch --env TMPDIR=/scratch --env HERMES_HOME=/scratch/hermes \
+        --env XDG_CACHE_HOME=/scratch/cache --env PYTHONDONTWRITEBYTECODE=1 \
+        "$unit_image" -P -B -m unittest discover -s /candidate/tests -v "${unit_args[@]}"
+}
+
+head=$(git rev-parse --verify HEAD)
+if "$unit"; then
+    run_unit
+    exit
 fi
+
+printf 'Testing committed checkout %s\n' "$head"
+git -c tar.umask=0022 archive "$head" | tar -x -C "$stage"
 # Reuse one repository-owned image tag; run by the ID returned by this build,
 # so a concurrent verifier updating the tag cannot change our tested bytes.
 docker build --iidfile "$stage/image-id" --tag "$image" --file "$stage/verification/Dockerfile" "$stage"
 read -r built_image < "$stage/image-id" || [[ -n ${built_image:-} ]]
 printf 'Running image %s\n' "$built_image"
-docker run --rm --pull=never --name "$name" --label "$label" --network none --read-only \
-    --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges \
-    --tmpfs /scratch:rw,nosuid,nodev,noexec,size=64m,mode=1777 "${unit_env[@]}" "$built_image" "${run_args[@]}"
+docker run "${docker_args[@]}" "$built_image"

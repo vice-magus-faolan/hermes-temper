@@ -64,14 +64,15 @@ See the [pinned stock verification workflow](.github/workflows/verify.yml) on th
 TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh
 ```
 
-For feedback before committing, run the same containerized unit suite on your working files instead:
+For feedback before committing, run just the unit suite on your working files. `--unit` never builds or pulls an image. It reuses the local image left by the full verifier, or you can supply the full `sha256:…` image ID of an already-present, trusted verifier image with Python 3.14, Git, the pinned stock Hermes source at `/opt/hermes` and its runtime dependencies, and no declared volumes:
 
 ```sh
 TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh --unit
-TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh --unit test_compare_cli_accepts_explicit_windows
+TMPDIR=/absolute/path/to/owned/scratch TEMPER_UNIT_IMAGE="$image_id" \
+  bash scripts/verify-docker.sh --unit test_compare_cli_accepts_explicit_windows
 ```
 
-Run from the checkout root on a Linux Docker host with Python 3 (used only to stage inputs). The optional selector is a Python `unittest -k` name substring, or a quoted glob. No matching tests is a failure. This mode uses current working bytes of Git-indexed files under `temper/` and `tests/`, plus the verifier's Python helpers and Dockerfile. Stage new files to include them; tracked deletions stay deleted. Other untracked or ignored files are not copied, and symlinks are refused. It does not change the index or commit anything. The first run may need the full pinned image build; later runs reuse Docker layers. The verifier prints the base HEAD and the image ID that actually ran. A unit pass skips native version, validation, Doctor, dispatch, model-turn and Kanban verification; the no-argument command and hosted `verify` still run those checks against committed HEAD.
+Run from the checkout root with a local Linux Docker daemon and host Python 3 for staging. If no compatible image is present, obtain a trusted one or run the full verifier once to build it. The optional selector is a `unittest -k` name substring or quoted glob; no match fails. The container sees only a read-only snapshot of Git-indexed `temper/`, `tests/` and the two Python verifier helpers, using current working bytes. Stage new files to include them; deleted files stay absent. The snapshot excludes untracked files (including ignored files), refuses links, and does not change the index. The verifier prints the base HEAD and actual image ID. A unit pass skips native version, validation, Doctor, dispatch, model-turn and Kanban checks. The no-argument command and hosted `verify` still run those checks against committed HEAD and ignore `TEMPER_UNIT_IMAGE`.
 
 In the full verification log, `native_model_turn` compares the real tool replies with Temper off and on, then shows the enabled arm's `temper report --json` read by a separate process after the agent exits. The provider verifies one present-file reply and one missing-file reply with distinct call IDs. Its counts describe this fixture only. They do not count duplicate hook callbacks or account for work Temper cannot see. The direct-dispatch terminal fixture separately checks replay.
 

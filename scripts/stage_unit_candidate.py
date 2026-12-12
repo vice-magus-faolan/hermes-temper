@@ -8,7 +8,7 @@ import stat
 import subprocess
 import sys
 
-INPUTS = ("temper", "tests", "scripts/native_verify.py", "scripts/stage_unit_candidate.py", "verification/Dockerfile")
+INPUTS = ("temper", "tests", "scripts/native_verify.py", "scripts/stage_unit_candidate.py")
 MAX_BYTES = 16 * 1024 * 1024
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
