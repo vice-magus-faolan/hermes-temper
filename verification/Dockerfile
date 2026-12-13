@@ -18,7 +18,7 @@ RUN git clone --depth 1 --branch v0.23.6 https://github.com/NousResearch/hermes-
     && chown -R 65532:65532 /opt/hermes
 COPY temper /candidate/temper
 COPY tests /candidate/tests
-COPY scripts/native_verify.py /candidate/scripts/native_verify.py
+COPY scripts/native_verify.py scripts/stage_unit_candidate.py /candidate/scripts/
 ENV PATH="/opt/runtime/bin:$PATH" PYTHONPATH=/candidate:/opt/hermes PYTHONDONTWRITEBYTECODE=1 \
     HOME=/scratch/home HERMES_HOME=/scratch/home/hermes TMPDIR=/scratch/home/tmp XDG_CACHE_HOME=/scratch/home/cache
 USER 65532:65532
