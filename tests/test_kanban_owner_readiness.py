@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 
 from scripts import native_verify
 
+PIN = "a6d60eda2aa6d0bf59189a79647ca8e35600a141"
+
 
 class KanbanOwnerReadinessTests(unittest.TestCase):
     def setUp(self):
@@ -17,7 +19,7 @@ class KanbanOwnerReadinessTests(unittest.TestCase):
         self.owner.poll.return_value = None
         self.ready = SimpleNamespace(
             state="ready", reason_code=None,
-            endpoint=SimpleNamespace(profile_id=str(self.home), code_sha=native_verify.HERMES_PIN),
+            endpoint=SimpleNamespace(profile_id=str(self.home), code_sha=PIN),
         )
         self.discover = Mock()
         # Stub the lazy discovery import; no Hermes runtime or owner process is needed.
@@ -32,7 +34,7 @@ class KanbanOwnerReadinessTests(unittest.TestCase):
         timeout = SimpleNamespace(state="inaccessible", reason_code="control_timeout", endpoint=None)
         self.discover.side_effect = [timeout, self.ready]
 
-        native_verify.wait_for_kanban_owner(self.home, self.owner)
+        native_verify.wait_for_kanban_owner(self.home, self.owner, PIN)
 
         self.assertEqual(self.discover.call_count, 2)
 
@@ -41,13 +43,13 @@ class KanbanOwnerReadinessTests(unittest.TestCase):
         self.discover.side_effect = [refused, self.ready]
 
         with self.assertRaisesRegex(AssertionError, r"inaccessible \(authorization\)"):
-            native_verify.wait_for_kanban_owner(self.home, self.owner)
+            native_verify.wait_for_kanban_owner(self.home, self.owner, PIN)
 
         self.discover.assert_called_once_with(self.home, timeout=1)
 
     def test_ready_verdict_with_wrong_profile_or_code_sha_fails(self):
         for profile_id, code_sha in (
-            ("other-hermes-home", native_verify.HERMES_PIN),
+            ("other-hermes-home", PIN),
             (str(self.home), "0" * 40),
         ):
             with self.subTest(profile_id=profile_id, code_sha=code_sha):
@@ -58,4 +60,4 @@ class KanbanOwnerReadinessTests(unittest.TestCase):
                 self.discover.side_effect = [wrong_owner, self.ready]
 
                 with self.assertRaises(AssertionError):
-                    native_verify.wait_for_kanban_owner(self.home, self.owner)
+                    native_verify.wait_for_kanban_owner(self.home, self.owner, PIN)
