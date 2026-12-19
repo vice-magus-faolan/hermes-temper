@@ -6,9 +6,32 @@ on:
 permissions:
   contents: read
 jobs:
-  verify:
+  releases:
+    # The tested-release table in scripts/verify-docker.sh is the only list of pins.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      hermes: ${{ steps.list.outputs.hermes }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: List tested releases
+        id: list
+        run: |
+          versions=$(bash scripts/verify-docker.sh --list)
+          printf '%s\n' "$versions"
+          printf 'hermes=%s\n' "$(printf '%s\n' "$versions" | jq -Rnc '[inputs]')" >> "$GITHUB_OUTPUT"
+  stock:
+    name: stock Hermes v${{ matrix.hermes }}
+    needs: releases
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        hermes: ${{ fromJSON(needs.releases.outputs.hermes) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -21,5 +44,20 @@ jobs:
       - name: Bind main push candidate
         if: github.event_name == 'push'
         run: test "$(git rev-parse HEAD)" = "${{ github.sha }}"
-      - name: Verify in pinned network-denied stock Hermes
-        run: bash scripts/verify-docker.sh
+      - name: Verify in pinned network-denied stock Hermes v${{ matrix.hermes }}
+        run: bash scripts/verify-docker.sh --hermes "${{ matrix.hermes }}"
+  verify:
+    # The required check: green only when every tested release verified this candidate.
+    needs: [releases, stock]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every tested release
+        env:
+          RELEASES: ${{ needs.releases.result }}
+          STOCK: ${{ needs.stock.result }}
+          TESTED: ${{ needs.releases.outputs.hermes }}
+        run: |
+          printf 'tested releases: %s\nrelease listing: %s\nstock matrix: %s\n' "$TESTED" "$RELEASES" "$STOCK"
+          test "$RELEASES" = success && test "$STOCK" = success
