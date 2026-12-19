@@ -391,9 +391,14 @@ def artifact_privacy(home: Path, actual: dict, fixture: Path, *, extra_canaries:
 
 
 def stock_tools() -> None:
-    # Native registry modules register their real handlers on import. No replacement handlers.
-    for module in ("file_tools", "skill_manager_tool", "skills_tool"):
-        importlib.import_module(f"tools.{module}")
+    # Native built-in discovery imports each release's own tool modules (file tools moved
+    # between tested releases), registering their real handlers. No replacement handlers.
+    from tools.registry import discover_builtin_tools, registry
+
+    discover_builtin_tools()
+    missing = [name for name in ("read_file", "search_files", "skill_manage", "skill_view", "terminal")
+               if registry.get_entry(name) is None]
+    assert not missing, f"stock built-in discovery did not register {missing}"
 
 
 def stock_compare_facts(fixture: Path, baseline: date, comparison: date) -> None:
