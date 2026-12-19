@@ -4,7 +4,14 @@ Temper records bounded, profile-local evidence about recurring tool outcomes. He
 
 ## Try Observe
 
-This v0.1 candidate targets stock Hermes Agent `v0.23.6` (`a6d60eda2aa6d0bf59189a79647ca8e35600a141`) on Linux with in-process plugins. Use a **new, disposable** profile home and the pinned Hermes CLI. From this checkout:
+This v0.1 candidate is verified on exactly these stock Hermes Agent releases, on Linux with in-process plugins:
+
+| Release | Upstream commit |
+| --- | --- |
+| `v0.23.6` | `a6d60eda2aa6d0bf59189a79647ca8e35600a141` |
+| `v1.0.7` | `364f6582025d4c9c85690e1030924699f175b02d` |
+
+Releases between or beyond these are untested. Use a **new, disposable** profile home and one of those Hermes CLIs. From this checkout:
 
 ```sh
 export HERMES_HOME=/absolute/path/to/disposable-hermes-home
@@ -58,13 +65,18 @@ This is a descriptive comparison of retained observations, not all native attemp
 
 ## Verify
 
-See the [pinned stock verification workflow](.github/workflows/verify.yml) on the candidate. It bakes the official Hermes lock, then exercises native validation, Doctor, stock direct dispatch, an `AIAgent.run_conversation` turn and a native Kanban card as an unprivileged user in a network-denied container. The two turns use the pinned Hermes test provider on loopback, not a live model. The log reports paired dispatch timings, capture and storage snapshots; see [how to read the observation benchmark](docs/phase-0.md#reading-the-hosted-observation-benchmark). To verify a committed checkout on a Docker host with available space, run:
+See the [pinned stock verification workflow](.github/workflows/verify.yml) on the candidate. For each tested release it runs a separate `stock Hermes vX.Y.Z` job, and the required `verify` check passes only when every one of them succeeded. Each job clones the release tag, requires its full upstream commit, bakes that release's committed Hermes lock, then exercises native validation, Doctor, stock direct dispatch, an `AIAgent.run_conversation` turn and a native Kanban card as an unprivileged user in a network-denied container. The two turns use the pinned Hermes test provider on loopback, not a live model. The log reports paired dispatch timings, capture and storage snapshots; see [how to read the observation benchmark](docs/phase-0.md#reading-the-hosted-observation-benchmark). To verify a committed checkout on a Docker host with available space, run every tested release, or one:
 
 ```sh
 TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh
+TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh --hermes 1.0.7
 ```
 
-For feedback before committing, run just the unit suite on your working files. `--unit` never builds or pulls an image. It reuses the local image left by the full verifier, or you can supply the full `sha256:…` image ID of an already-present, trusted verifier image with Python 3.14, Git, the pinned stock Hermes source at `/opt/hermes` and its runtime dependencies, and no declared volumes:
+Each release builds its own `hermes-temper-verifier:stock-vX.Y.Z` image (about 2 GB). The verifier passes the expected version and commit into the network-denied container separately from the image build; before any test, `native_verify.py --check-target` must refuse every other tested release and a dummy one (exit 3), then accept the installed Hermes only if its native version, commit, distance from the tag and checkout HEAD all match. The log ends with one `hermes_outcome vX.Y.Z exit=N` line per release; any failure fails the run after the remaining releases have been tried.
+
+To add a release, append its version and the full commit of its `v`-tag to `pins` in `scripts/verify-docker.sh` (the hosted matrix reads it through `--list`), run the full verifier for it, fix only real compatibility differences, and add it to the table above. Do not describe a range: list only releases that passed.
+
+For feedback before committing, run just the unit suite on your working files. `--unit` never builds or pulls an image. It reuses the local `v0.23.6` image left by the full verifier, or you can supply the full `sha256:…` image ID of an already-present, trusted verifier image with Python 3.14, Git, the pinned stock Hermes source at `/opt/hermes` and its runtime dependencies, and no declared volumes:
 
 ```sh
 TMPDIR=/absolute/path/to/owned/scratch bash scripts/verify-docker.sh --unit
@@ -80,7 +92,7 @@ In the full verification log, `native_model_turn` compares the real tool replies
 
 If the dispatch or worker fails, `native_kanban_failure` shows the failed stage, recognized native exit or refusal codes, and separate counts from the board and the loopback provider. An owner admission does not mean the provider received a request; a recorded provider POST can still be rejected before a scripted reply is selected. An unreadable board ledger is reported as unknown, not empty. The failure line contains no logs, credentials, task identifiers, or tool payloads.
 
-The pinned Kanban admission does not accept a safe-mode setting. The verifier therefore has no safe Kanban tool replies, worker exit, or retained counts to compare. The pinned safe-worker policy suppresses plugin hooks on the ordinary synchronous tool path; an empty report would not mean no tool ran. These fixtures do not cover fault-dependent drain, interactive CLI or messaging gateway turns, cron, subagents, paid/live models, Hindsight, Waypoint, or later Hermes releases. See the [Phase 0 charter](docs/phase-0.md) for the design and deferred work.
+The `v0.23.6` Kanban admission does not accept a safe-mode setting, and the verifier submits none on any release. It therefore has no safe Kanban tool replies, worker exit, or retained counts to compare. The `v0.23.6` safe-worker policy suppresses plugin hooks on the ordinary synchronous tool path; an empty report would not mean no tool ran. These fixtures do not cover fault-dependent drain, interactive CLI or messaging gateway turns, cron, subagents, paid/live models, Hindsight, Waypoint, or Hermes releases outside the table above. See the [Phase 0 charter](docs/phase-0.md) for the design and deferred work.
 
 ## License and credit
 

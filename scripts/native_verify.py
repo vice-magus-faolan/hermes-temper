@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
@@ -19,14 +20,14 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MethodType
-from typing import TYPE_CHECKING, Callable, cast
+from typing import TYPE_CHECKING, Callable, Mapping, NamedTuple, cast
 
 if TYPE_CHECKING:
     from temper.runtime import Collector
 
 HERMES = (sys.executable, "-m", "hermes_cli.main")
 CANDIDATE = Path(__file__).resolve().parents[1] / "temper"
-NAMESPACE = "agent-plugin-temper-ca98e822"  # v0.23.6 namespace for the exact directory key
+NAMESPACE = "agent-plugin-temper-ca98e822"  # native namespace for the exact directory key on each tested pin
 SKILL = "oak-notice-canary-07"
 BODY = "temperFixtureBodyCanary_83"
 SESSION = "temperSessionCanary_17"
@@ -40,7 +41,45 @@ TURN_KEY = "temper-loopback-fixture"
 TURN_CALL_IDS = ("call_fake_1", "call_fake_2")  # Pinned fake allocates IDs per server.
 KANBAN_SUMMARY = "Read the two disposable fixture files."
 KANBAN_BOARD = "temper-probe"
-HERMES_PIN = "a6d60eda2aa6d0bf59189a79647ca8e35600a141"
+# The launcher passes the expected release separately from the image build. The
+# verifier compares it with the Hermes that is actually importable here.
+TARGET_ENV = ("TEMPER_EXPECTED_HERMES_VERSION", "TEMPER_EXPECTED_HERMES_COMMIT")
+TARGET_MISMATCH_EXIT = 3
+
+
+class Target(NamedTuple):
+    version: str
+    commit: str
+
+
+def expected_target(environ: Mapping[str, str] = os.environ) -> Target:
+    version, commit = (environ.get(name, "") for name in TARGET_ENV)
+    if not (re.fullmatch(r"\d+\.\d+\.\d+", version) and re.fullmatch(r"[0-9a-f]{40}", commit)):
+        raise SystemExit(f"Set {TARGET_ENV[0]} to X.Y.Z and {TARGET_ENV[1]} to the full upstream commit.")
+    return Target(version, commit)
+
+
+def installed_target() -> tuple[str, str | None, int | None, str | None]:
+    """Native version identity plus the checkout HEAD of the imported Hermes source."""
+    import hermes_cli
+    from hermes_cli.version_info import get_version_info
+
+    info = get_version_info()
+    source = Path(hermes_cli.__file__).resolve().parents[1]
+    checkout = subprocess.run(("git", "-C", str(source), "rev-parse", "HEAD"),
+                              capture_output=True, text=True, timeout=10)
+    head = checkout.stdout.strip() if checkout.returncode == 0 else None
+    return info.base_version, info.commit, info.distance, head
+
+
+def check_target(expected: Target, installed: tuple[str, str | None, int | None, str | None]) -> None:
+    """Refuse to verify anything but the exact expected stock release."""
+    if installed != (expected.version, expected.commit, 0, expected.commit):
+        version, commit, distance, head = installed
+        print(f"Hermes target mismatch: expected v{expected.version} {expected.commit}; "
+              f"found v{version} {commit} distance={distance} checkout={head}", file=sys.stderr, flush=True)
+        raise SystemExit(TARGET_MISMATCH_EXIT)
+    print(f"Hermes target: v{expected.version} {expected.commit}", flush=True)
 
 
 def invoke(home: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -317,10 +356,10 @@ def run_observation_arm(directory: Path, fixture: Path, condition: str) -> dict:
     return json.loads(lines[0])
 
 
-def observation_timing(fixture: Path) -> None:
+def observation_timing(fixture: Path, target: Target) -> None:
     print(json.dumps({"benchmark": "Temper observation", "runner": platform.platform(),
                       "python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "uid": os.getuid(),
-                      "producer": "stock v0.23.6 tools.calls.handle_function_call (read_file)",
+                      "producer": f"stock v{target.version} tools.calls.handle_function_call (read_file)",
                       "ordinary": "alternating tiny present file and absent file", "burst": "present file, held write lock",
                       "order": OBSERVATION_ORDER, "pairs": len(OBSERVATION_ORDER), "warmups_per_workload_arm": WARMUPS,
                       "measure": "dispatch entry to return", "callback_own_time": "unmeasured"}), flush=True)
@@ -352,9 +391,14 @@ def artifact_privacy(home: Path, actual: dict, fixture: Path, *, extra_canaries:
 
 
 def stock_tools() -> None:
-    # Native registry modules register their real handlers on import. No replacement handlers.
-    for module in ("file_tools", "skill_manager_tool", "skills_tool"):
-        importlib.import_module(f"tools.{module}")
+    # Native built-in discovery imports each release's own tool modules (file tools moved
+    # between tested releases), registering their real handlers. No replacement handlers.
+    from tools.registry import discover_builtin_tools, registry
+
+    discover_builtin_tools()
+    missing = [name for name in ("read_file", "search_files", "skill_manage", "skill_view", "terminal")
+               if registry.get_entry(name) is None]
+    assert not missing, f"stock built-in discovery did not register {missing}"
 
 
 def stock_compare_facts(fixture: Path, baseline: date, comparison: date) -> None:
@@ -599,7 +643,7 @@ def assert_native_model_turn(fixture: Path) -> None:
         assert not any(actual["exclusions"].values()) and not actual["drops"], actual
 
 
-def wait_for_kanban_owner(home: Path, owner: subprocess.Popen[bytes]) -> None:
+def wait_for_kanban_owner(home: Path, owner: subprocess.Popen[bytes], code_sha: str) -> None:
     from hermes_cli.gateway_runtime import discover_gateway_endpoint
 
     def ready() -> bool:
@@ -611,7 +655,7 @@ def wait_for_kanban_owner(home: Path, owner: subprocess.Popen[bytes]) -> None:
         assert verdict.state == "ready" and verdict.endpoint, (
             f"native Kanban owner discovery: {verdict.state} ({verdict.reason_code})"
         )
-        assert verdict.endpoint.profile_id == str(home) and verdict.endpoint.code_sha == HERMES_PIN
+        assert verdict.endpoint.profile_id == str(home) and verdict.endpoint.code_sha == code_sha
         return True
 
     wait_for_observation(ready, "native Kanban owner did not become ready", timeout=45, interval=.1)
@@ -726,7 +770,8 @@ def print_kanban_failure(board_dir: Path, task_id: str, stage: str, requests: li
     }, sort_keys=True), flush=True)
 
 
-def run_kanban_card(home: Path, workspace: Path, env: dict[str, str], requests: list[dict]) -> tuple[str, int, dict]:
+def run_kanban_card(home: Path, workspace: Path, env: dict[str, str], requests: list[dict],
+                    code_sha: str) -> tuple[str, int, dict]:
     from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
     def board(*args: str) -> str:
@@ -741,7 +786,7 @@ def run_kanban_card(home: Path, workspace: Path, env: dict[str, str], requests: 
                                  stdout=log_file, stderr=subprocess.STDOUT)
     stage = "owner_readiness"
     try:
-        wait_for_kanban_owner(home, owner)
+        wait_for_kanban_owner(home, owner, code_sha)
         stage = "dispatch"
         tick = json.loads(board("dispatch", "--max", "1", "--json"))
         assert [entry["task_id"] for entry in tick["spawned"]] == [task_id], "native dispatcher did not spawn the card"
@@ -785,7 +830,7 @@ def run_kanban_card(home: Path, workspace: Path, env: dict[str, str], requests: 
     return task_id, run["id"], provenance
 
 
-def assert_native_kanban(fixture: Path) -> None:
+def assert_native_kanban(fixture: Path, target: Target) -> None:
     from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall, write_hermes_home
 
     with TemporaryDirectory(prefix="kanban-", dir=fixture.parent.parent) as directory:
@@ -814,7 +859,7 @@ def assert_native_kanban(fixture: Path) -> None:
             shutil.copytree(CANDIDATE, home / "plugins" / "temper")
             cli(home, "plugins", "enable", "temper", env=env)
             cli(home, "kanban", "boards", "create", KANBAN_BOARD, env=env)
-            task_id, run_id, provenance = run_kanban_card(home, workspace, env, provider.requests)
+            task_id, run_id, provenance = run_kanban_card(home, workspace, env, provider.requests, target.commit)
         requests = [record for record in provider.requests if record["kind"] == "main"]
         replies = scripted_replies(requests, expected, ids)
         assert_read_replies(paths, replies[:2])
@@ -846,7 +891,7 @@ def report_kanban_coverage(home: Path, paths: tuple[Path, Path], env: dict[str, 
         "drops": actual["drops"] if readable else None, "report": actual,
         "temper_db_present_before_report": db_present, "duplicate_hook_callbacks": None,
         "total_native_attempts": None,
-        "safe_worker_contrast": "not exercised: pinned Kanban admission has no safe-mode input; "
+        "safe_worker_contrast": "not exercised: this verifier submits no safe-mode Kanban admission; "
                                 "no safe-worker call ledger, exits or retained counts",
     }, sort_keys=True), flush=True)
     assert actual["schema_version"] == 1 and actual["coverage"]["total_native_attempts"] is None, actual
@@ -856,15 +901,19 @@ def report_kanban_coverage(home: Path, paths: tuple[Path, Path], env: dict[str, 
 
 
 def main() -> None:
-    from hermes_cli.version_info import get_version_info
-
-    assert os.getuid() == 65532 and get_version_info().base_version == "0.23.6"
+    assert os.getuid() == 65532
     if len(sys.argv) == 3 and sys.argv[1] == "--terminal-producer":
         terminal_producer(Path(sys.argv[2]))
         return
     if len(sys.argv) == 3 and sys.argv[1] == "--model-turn-producer":
         model_turn_producer(sys.argv[2])
         return
+    # The producers above are children of a checked parent; the loopback env omits the target.
+    target = expected_target()
+    check_target(target, installed_target())
+    if sys.argv[1:] == ["--check-target"]:
+        return
+    assert len(sys.argv) == 1, "usage: native_verify.py [--check-target]"
     stock_tools()
     home = Path(os.environ["HERMES_HOME"])
     base, other = home.with_name("baseline"), home.with_name("other")
@@ -919,9 +968,9 @@ def main() -> None:
     assert not root.exists() and native_skill.read_bytes() == skill_bytes
     print("Native assertions: exact recurrence denominators, unchanged returns, skill mutation/reuse/lock, "
           "multiplexed profile isolation, fail-open corruption, artifact privacy, disable, uninstall and purge")
-    observation_timing(fixture)
+    observation_timing(fixture, target)
     assert_native_model_turn(fixture)
-    assert_native_kanban(fixture)
+    assert_native_kanban(fixture, target)
 
 
 if __name__ == "__main__":
