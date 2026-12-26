@@ -19,7 +19,10 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
-SCHEMA_VERSION = 1
+from .diagnose import CONFLICTING, TERMINAL_RESULT, block_source, diagnose
+
+SCHEMA_VERSION = 1  # public JSON contract; additive fields do not change it
+STORE_VERSION = 2
 QUEUE_CAPACITY = 256
 MAX_ID_BYTES = 1024
 MAX_ROWS = 20_000
@@ -36,7 +39,7 @@ _MAX_TERMINAL_RESULT_CHARS = 100_000  # Bound parsing at the pre-transform hook,
 SKILL_ACTIONS = {"created": "create", "patched": "patch", "edited": "edit", "loaded": "load"}
 IDENTITY_FIELDS = ("session_id", "turn_id", "tool_call_id")
 _STORE_ERRORS = (OSError, ValueError, sqlite3.Error)
-_SCHEMA = {
+_SCHEMA_V1 = {
     "calls": "CREATE TABLE calls(id BLOB PRIMARY KEY, day TEXT NOT NULL, tool_class TEXT NOT NULL, "
              "outcome TEXT, conflicted INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID",
     "calls_day": "CREATE INDEX calls_day ON calls(day)",
@@ -46,6 +49,10 @@ _SCHEMA = {
     "private": "CREATE TABLE private(slot INTEGER PRIMARY KEY CHECK(slot = 1), "
                "key BLOB NOT NULL) WITHOUT ROWID",
 }
+_REASON_COLUMN = "reason TEXT"
+# SQLite appends an added column to the stored DDL, so upgraded and fresh stores have the same text.
+_SCHEMA = {**_SCHEMA_V1, "calls": _SCHEMA_V1["calls"].replace(") WITHOUT", f", {_REASON_COLUMN}) WITHOUT")}
+_SCHEMAS = {1: _SCHEMA_V1, STORE_VERSION: _SCHEMA}
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +61,7 @@ class ToolFact:
     digest: bytes
     tool_class: str
     outcome: str | None
+    reason: str | None = None  # set only for blocked and unclassified calls
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,30 +98,59 @@ def _flag(value: object) -> int:
     return int(value) if type(value) is bool else 2
 
 
-def _terminal_outcome(status: object, result: object) -> str | None:
+def _hook_outcome(status: object, error_type: object) -> tuple[str | None, str | None]:
+    """Classify the native hook status alone, as (outcome, reason)."""
+    known = status if type(status) is str and len(status) <= 16 else ""
+    if known == "blocked":
+        return known, block_source(error_type)
+    if known in _HOOK_OUTCOMES:
+        return known, None
+    if known == "timeout":
+        return None, "tool_timeout"
+    return None, "missing_status" if status is None else "unsupported_status"
+
+
+def _terminal_outcome(status: object, error_type: object, result: object) -> tuple[str | None, str | None]:
     # Stock dispatch explicitly emits these; its generic ok/error may describe
     # a launch acknowledgement or an error envelope with no command outcome.
-    if type(status) is str and status in ("blocked", "cancelled"):
-        return status
+    hook_outcome, hook_reason = _hook_outcome(status, error_type)
+    if hook_outcome in ("blocked", "cancelled"):
+        return hook_outcome, hook_reason
+    outcome, reason = _terminal_reply(result)
+    if outcome is None and hook_reason == "tool_timeout":
+        reason = hook_reason
+    return outcome, reason
+
+
+def _terminal_reply(result: object) -> tuple[str | None, str | None]:
+    """Classify the terminal tool's own structured reply, as (outcome, reason)."""
+    if result is None:
+        return None, "missing_reply"
     if type(result) is str:
         if len(result) > _MAX_TERMINAL_RESULT_CHARS:
-            return None
+            return None, "oversized_reply"
         try:
             result = json.loads(result)
         except (ValueError, RecursionError):
-            return None
+            return None, "unstructured_reply"
     if type(result) is not dict:
-        return None
-    if result.get("status") == "blocked":
-        return "blocked"
+        return None, "unstructured_reply"
+    status = result.get("status")
+    if status == "blocked":
+        return "blocked", TERMINAL_RESULT
     # Background launches carry a session ID and can report zero before exit.
     # Pending, yielded and error replies are not foreground exit results either.
-    if "session_id" in result or "status" in result or result.get("error", True) is not None:
-        return None
+    if status == "pending_approval":
+        return None, "pending_approval"
+    if "session_id" in result or status == "yielded_to_background":
+        return None, "background_process"
+    if status == "error" or result.get("error") is not None:
+        return None, "error_reply"
     exit_code = result.get("exit_code")
-    if type(exit_code) is not int or type(result.get("output")) is not str:
-        return None
-    return "ok" if exit_code == 0 else "nonzero"
+    if ("status" in result or "error" not in result or type(exit_code) is not int
+            or type(result.get("output")) is not str):
+        return None, "unsupported_reply"
+    return "ok" if exit_code == 0 else "nonzero", None
 
 
 def _check_mode(info: os.stat_result, mode: int, *, parent: bool = False) -> None:
@@ -196,29 +233,43 @@ class Store:
             yield conn
 
     @staticmethod
-    def _schema_key(conn: sqlite3.Connection, *, initialize: bool = False) -> bytes:
+    def _schema_version(conn: sqlite3.Connection) -> int:
+        """The supported version of this store, or 0 when it has no version or objects yet."""
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         objects = dict(conn.execute("SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"))
-        if initialize and version == 0 and not objects:
-            key = os.urandom(32)
-            for ddl in _SCHEMA.values():
-                conn.execute(ddl)
-            conn.execute("INSERT INTO private VALUES (1, ?)", (key,))
-            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            return key
-        if version != SCHEMA_VERSION or objects != _SCHEMA:
+        if (version or objects) and _SCHEMAS.get(version) != objects:
             raise ValueError("unsupported Temper schema")
+        return version
+
+    @staticmethod
+    def _key(conn: sqlite3.Connection) -> bytes:
         row = conn.execute("SELECT key FROM private WHERE slot=1").fetchone()
         if row is None or type(row[0]) is not bytes or len(row[0]) != 32:
             raise ValueError("unavailable Temper key")
         return row[0]
+
+    @classmethod
+    def _prepare(cls, conn: sqlite3.Connection) -> bytes:
+        """Create or upgrade the schema in the caller's transaction, so a failure changes nothing."""
+        version = cls._schema_version(conn)
+        if version == 0:
+            for ddl in _SCHEMA.values():
+                conn.execute(ddl)
+            conn.execute("INSERT INTO private VALUES (1, ?)", (os.urandom(32),))
+        elif version < STORE_VERSION:
+            cls._key(conn)  # leave a store without a usable identity key as it was found
+            conn.execute(f"ALTER TABLE calls ADD COLUMN {_REASON_COLUMN}")
+        if version != STORE_VERSION:
+            conn.execute(f"PRAGMA user_version={STORE_VERSION}")
+            cls._schema_version(conn)  # commit only a schema that later readers will accept
+        return cls._key(conn)
 
     @contextmanager
     def writer(self) -> Iterator[tuple[sqlite3.Connection, bytes]]:
         with self._connect(writer=True) as conn:
             # Lock only schema/key decision. Independent writers share one persisted key.
             with _transaction(conn, "BEGIN IMMEDIATE"):
-                key = self._schema_key(conn, initialize=True)
+                key = self._prepare(conn)
             yield conn, key
 
     @staticmethod
@@ -229,17 +280,21 @@ class Store:
 
     @classmethod
     def _store_call(cls, conn: sqlite3.Connection, fact: ToolFact) -> None:
-        row = conn.execute("SELECT tool_class, outcome, conflicted FROM calls WHERE id=?",
+        row = conn.execute("SELECT tool_class, outcome, conflicted, reason FROM calls WHERE id=?",
                            (fact.digest,)).fetchone()
         if row is not None:
             if not row[2] and row[:2] != (fact.tool_class, fact.outcome):
                 # Conflicts invalidate the original row, including its original window.
                 conn.execute("UPDATE calls SET conflicted=1 WHERE id=?", (fact.digest,))
+            elif not row[2] and row[3] not in (None, fact.reason):
+                # The outcome still agrees, so its count stands; only the reason becomes unknown.
+                # An older row without a reason keeps none: a replay does not explain history.
+                conn.execute("UPDATE calls SET reason=? WHERE id=?", (CONFLICTING, fact.digest))
         elif conn.execute("SELECT count(*) FROM calls").fetchone()[0] >= MAX_ROWS:
             cls._count(conn, DailyFact(fact.day, "drop", "capacity"))
         else:
-            conn.execute("INSERT INTO calls(id, day, tool_class, outcome) VALUES (?, ?, ?, ?)",
-                         (fact.digest, fact.day, fact.tool_class, fact.outcome))
+            conn.execute("INSERT INTO calls(id, day, tool_class, outcome, reason) VALUES (?, ?, ?, ?, ?)",
+                         (fact.digest, fact.day, fact.tool_class, fact.outcome, fact.reason))
 
     def write(self, conn: sqlite3.Connection, today: date, fact: Fact | None, drops: Counter) -> None:
         cutoff = (today - timedelta(days=RETENTION_DAYS - 1)).isoformat()
@@ -259,9 +314,27 @@ class Store:
 
     def read_windows(self, *windows: tuple[str, str], tool_class: str | None = None) -> tuple[dict, ...]:
         """Read all requested windows from one validated rollback-journal snapshot."""
-        with self._connect(writer=False) as conn, _transaction(conn, "BEGIN"):
-            self._schema_key(conn)
+        with self._snapshot() as (conn, _version):
             return tuple(self._read_window(conn, start, end, tool_class) for start, end in windows)
+
+    def read_report(self, start: str, end: str) -> dict:
+        """Read one window and its diagnosis from the same snapshot."""
+        with self._snapshot() as (conn, version):
+            reason = "reason" if version == STORE_VERSION else "NULL"
+            rows = conn.execute(f"SELECT tool_class, outcome, {reason}, day, count(*) FROM calls "
+                                "WHERE conflicted = 0 AND day BETWEEN ? AND ? GROUP BY 1, 2, 3, 4", (start, end))
+            # Validate tools and outcomes before grouping their reasons.
+            return {**self._read_window(conn, start, end, None), "diagnosis": diagnose(rows)}
+
+    @contextmanager
+    def _snapshot(self) -> Iterator[tuple[sqlite3.Connection, int]]:
+        # Readers accept every supported version and never create or upgrade a store.
+        with self._connect(writer=False) as conn, _transaction(conn, "BEGIN"):
+            version = self._schema_version(conn)
+            if not version:
+                raise ValueError("unsupported Temper schema")
+            self._key(conn)
+            yield conn, version
 
     @staticmethod
     def _read_window(conn: sqlite3.Connection, start: str, end: str, tool_class: str | None) -> dict:
@@ -335,7 +408,7 @@ class Collector:
             except queue.Full:
                 self._drop("queue_full")
 
-    def post_tool_call(self, *, tool_name=None, status=None, result=None, **event) -> None:
+    def post_tool_call(self, *, tool_name=None, status=None, error_type=None, result=None, **event) -> None:
         tool_class = TOOL_CLASSES.get(tool_name) if type(tool_name) is str and len(tool_name) <= 32 else None
         if tool_class is None or self._closed.is_set():
             return
@@ -349,10 +422,10 @@ class Collector:
             self._admit(DailyFact(day, "exclude", "identity"))
             return
         if tool_class == "terminal":
-            outcome = _terminal_outcome(status, result)
+            outcome, reason = _terminal_outcome(status, error_type, result)
         else:
-            outcome = status if type(status) is str and len(status) <= 16 and status in _HOOK_OUTCOMES else None
-        self._admit(ToolFact(day, digest, tool_class, outcome))
+            outcome, reason = _hook_outcome(status, error_type)
+        self._admit(ToolFact(day, digest, tool_class, outcome, reason))
 
     def on_skill_lifecycle(self, *, action=None, reused=None, reuse_after_patch=None, **_ignored) -> None:
         label = SKILL_ACTIONS.get(action) if type(action) is str and len(action) <= 16 else None
@@ -439,10 +512,10 @@ class Collector:
                 "retention_days": RETENTION_DAYS,
                 "maximum_unique_calls": MAX_ROWS,
             },
-            "patterns": [], "skills": [], "drops": {}, "exclusions": {},
+            "patterns": [], "skills": [], "drops": {}, "exclusions": {}, "diagnosis": None,
         }
         try:
-            result.update(self._store.read(start, end.isoformat()))
+            result.update(self._store.read_report(start, end.isoformat()))
         except _STORE_ERRORS:
             result.update(state="unavailable", diagnostic="store_unavailable")
         else:
