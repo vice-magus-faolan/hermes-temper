@@ -10,6 +10,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
+from .diagnose import render_report
 from .evaluate import Window, compare
 from .runtime import Collector, OUTCOMES, RETENTION_DAYS, Store, TOOL_CLASSES, render_status
 
@@ -28,9 +29,9 @@ def _setup(parser: argparse.ArgumentParser) -> None:
     commands = parser.add_subparsers(dest="temper_command", required=True)
     status = commands.add_parser("status", help="show collection state")
     status.add_argument("--json", action="store_true", dest="as_json")
-    report = commands.add_parser("report", help="report bounded recurrence evidence")
+    report = commands.add_parser("report", help="show what was blocked or unclassified, and on how many days")
     report.add_argument("--days", type=int, required=True, choices=range(1, RETENTION_DAYS + 1), metavar="N")
-    report.add_argument("--json", action="store_true", required=True)
+    report.add_argument("--json", action="store_true", dest="as_json", help="print all retained counts as JSON")
     comparison = commands.add_parser("compare", help="compare one observed tool outcome across UTC dates")
     comparison.add_argument("--tool", required=True, choices=sorted(TOOL_CLASSES.values()))
     comparison.add_argument("--outcome", required=True, choices=sorted(OUTCOMES))
@@ -91,7 +92,8 @@ def register(ctx) -> None:
             result = collector.status()
             print(json.dumps(result, sort_keys=True) if args.as_json else render_status(result))
         else:
-            print(json.dumps(collector.report(args.days), sort_keys=True))
+            result = collector.report(args.days)
+            print(json.dumps(result, sort_keys=True) if args.as_json else render_report(result))
         return 0
 
     collector = None if _compare_invocation() else Collector(directory)

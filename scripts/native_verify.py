@@ -33,6 +33,8 @@ BODY = "temperFixtureBodyCanary_83"
 SESSION = "temperSessionCanary_17"
 TURN = "temperTurnCanary_67"
 CALL_PREFIX = "temperCallCanary_12"
+BLOCKER = "temper-blocker-canary-58"
+BLOCK_MESSAGE = "temperBlockMessageCanary_29"
 OBSERVATION_ORDER = (("off", "on"), ("on", "off"), ("on", "off"), ("off", "on"))
 WARMUPS, ORDINARY_CALLS, BURST_CALLS = 8, 120, 512
 OBSERVATION_RESULT = "Temper observation arm: "
@@ -517,12 +519,54 @@ def assert_native_terminal(home: Path, base: Path, fixture: Path) -> None:
     assert actual["state"] == "partial" and actual["coverage"]["total_native_attempts"] is None, actual
     assert actual["exclusions"] == {"unknown_outcome": 1, "conflicting_identity": 0}, actual
     assert not actual["drops"], actual
+    once = {"tool_class": "terminal", "count": 1, "distinct_days": 1, "busiest_day_count": 1}
+    assert actual["diagnosis"]["block_sources"] == [
+        {**once, "source": "terminal_result", "unknown_reason": None}], actual
+    assert actual["diagnosis"]["unclassified"] == [{**once, "reason": "background_process"}], actual
     artifact_privacy(home, actual, fixture, extra_canaries=(
         "temperTerminalCommandCanary_36", ok["output"], str(fixture.parent), "temperTerminalMissingCanary_41",
         "temperTerminalSideEffectCanary_72", blocked["error"], background_id,
     ))
     print("Native terminal: unchanged foreground replies and workdir refusal; normal exit retained 4 classified "
           "outcomes and 1 unknown background start, excluding replay and private payloads")
+
+
+def assert_native_plugin_block(home: Path, fixture: Path) -> None:
+    """A real blocking plugin, not a synthetic event, must produce the plugin_block source."""
+    guard = home / "plugins" / BLOCKER
+    guard.mkdir(parents=True)
+    (guard / "plugin.yaml").write_text(
+        f"manifest_version: 1\nname: {BLOCKER}\nversion: 0.0.1\ndescription: Disposable blocking fixture\n"
+        "provides_hooks:\n  - pre_tool_call\n")
+    (guard / "__init__.py").write_text(
+        "def register(ctx):\n"
+        "    ctx.register_hook('pre_tool_call', lambda **event: "
+        f"{{'action': 'block', 'message': {BLOCK_MESSAGE!r}}} if event['tool_name'] == 'read_file' else None)\n")
+    cli(home, "plugins", "enable", BLOCKER)
+
+    def blocked_reads() -> list[str]:
+        with native_profile(home):
+            if collector := registered_collector():
+                assert collector._ready.wait(5) and collector._key is not None, "Temper writer did not start"
+            return [dispatch("read_file", {"path": str(fixture)}, "blocked", f"{CALL_PREFIX}-blocked-{index}")
+                    for index in (1, 2, 2)]  # the last call replays one identity
+
+    baseline = blocked_reads()
+    assert all(BLOCK_MESSAGE in json.loads(reply)["error"] for reply in baseline), baseline
+    install(home)
+    assert blocked_reads() == baseline, "Temper changed a native plugin block"
+    actual = report(home)
+    seen = {"tool_class": "file_read", "count": 2, "distinct_days": 1, "busiest_day_count": 2}
+    assert actual["diagnosis"] == {
+        "blocks": [{**seen, "classified_unique_denominator": 2, "classified_days": 1}],
+        "block_sources": [{**seen, "source": "plugin_block", "unknown_reason": None}],
+        "unclassified": [],
+    }, actual
+    artifact_privacy(home, actual, fixture, extra_canaries=(BLOCK_MESSAGE, BLOCKER))
+    text = cli(home, "temper", "report", "--days", "7")
+    assert "plugin_block: 2 on one UTC day only" in text, text
+    assert not any(secret in text for secret in (BLOCK_MESSAGE, BLOCKER, str(fixture), SESSION, TURN, CALL_PREFIX)), text
+    print("Native plugin block: unchanged refusals reported as plugin_block without the plugin name or message")
 
 
 def model_turn_producer(base_url: str) -> None:
@@ -958,6 +1002,7 @@ def main() -> None:
     assert_report(report(home))
     assert_native_compare(home, other, root, fixture)
     assert_native_terminal(home.with_name("terminal"), base, fixture)
+    assert_native_plugin_block(home.with_name("blocked"), fixture)
 
     print(cli(home, "plugins", "disable", "temper"), end="")
     disabled = invoke(home, "temper", "status", "--json")

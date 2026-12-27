@@ -8,6 +8,7 @@ set -euo pipefail
 pins=(
     "0.23.6 a6d60eda2aa6d0bf59189a79647ca8e35600a141"
     "1.0.7 364f6582025d4c9c85690e1030924699f175b02d"
+    "1.0.8 a6a705983d77be85fa50121eb5f7768f4f6c321d"
 )
 
 usage() {

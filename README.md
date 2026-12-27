@@ -4,12 +4,13 @@ Temper records bounded, profile-local evidence about recurring tool outcomes. He
 
 ## Try Observe
 
-This v0.1 candidate is verified on exactly these stock Hermes Agent releases, on Linux with in-process plugins:
+Temper v0.2 is verified on exactly these stock Hermes Agent releases, on Linux with in-process plugins:
 
 | Release | Upstream commit |
 | --- | --- |
 | `v0.23.6` | `a6d60eda2aa6d0bf59189a79647ca8e35600a141` |
 | `v1.0.7` | `364f6582025d4c9c85690e1030924699f175b02d` |
+| `v1.0.8` | `a6a705983d77be85fa50121eb5f7768f4f6c321d` |
 
 Releases between or beyond these are untested. Use a **new, disposable** profile home and one of those Hermes CLIs. From this checkout:
 
@@ -28,12 +29,65 @@ Start a fresh Hermes process for that profile and perform ordinary `read_file`, 
 ```sh
 hermes temper status
 hermes temper status --json
+hermes temper report --days 7
 hermes temper report --days 7 --json
 ```
 
 `status` distinguishes no retained evidence, retained evidence (`collecting`, not a liveness check), known partial coverage, and unavailable storage. Reports cover 1–30 inclusive UTC calendar days and show their date boundaries. For each tool class, the denominator is distinct classified hook outcomes in the selected window, not all execution attempts. `coverage.total_native_attempts` is `null` because no complete native census is available. An observed failure count can help pick what to investigate; it does not identify identical retries or prove that failures were avoidable.
 
 For `terminal`, `ok` and `nonzero` mean a foreground reply reported zero or a nonzero exit. `nonzero` says nothing about cause or intent: a false test condition, an expected failed check, and a command failure can all report nonzero. Only explicit structured blocks and cancellations get those labels. Background starts (even with a reported zero), pending approval, error replies without a usable foreground exit, and missing or unrecognized results are unknown. Temper does not follow background processes or infer child outcomes from `execute_code` replies.
+
+## Diagnose recurring blocks
+
+`hermes temper report --days N` answers three questions: what keeps getting blocked, on how many distinct UTC days, and what could not be classified. For example:
+
+```text
+Temper report: partial
+2026-12-02 to 2026-12-08 UTC, inclusive; the last day is still in progress
+
+Blocked calls, out of classified calls for each tool:
+  terminal: 9 of 60 (15.0%), across 3 distinct UTC days (busiest day: 6); classified calls on 5 UTC day(s)
+    plugin_block: 6 across 3 distinct UTC days (busiest day: 4)
+    terminal_result: 3 on one UTC day only
+    other outcomes: nonzero 11, ok 40
+
+Could not be classified, and not in the totals above:
+  terminal: background_process: 4 across 2 distinct UTC days (busiest day: 3)
+  no reliable tool or reason: none recorded
+
+Lost observations: none recorded
+```
+
+A high count on one day is a burst, not a recurring block. Look first at a source that returns on several days. Days are UTC calendar dates, so two blocks a few minutes apart across midnight UTC count as two days.
+
+A **source** names the step that refused the call. Temper recognizes only these exact values of the native `post_tool_call` `error_type`, and only when the hook status is `blocked`:
+
+| Source | What refused the call |
+| --- | --- |
+| `plugin_block` | A plugin's `pre_tool_call` hook, including an approval it asked for that was not granted |
+| `guardrail_block` | Hermes tool guardrails |
+| `tool_scope_block`, `hosted_tool_refused` | The session's tool scope, or a hosted allowlist |
+| `suspected_pruned_tool_arguments` | Hermes found a compression marker in the arguments |
+| `tool_dispatch_unrecorded`, `tool_dispatch_interrupted` | Hermes v1.0.8 could not record the dispatch, or it was interrupted first |
+| `terminal_result` | The hook was not blocked, but the terminal tool's structured reply says `status: blocked` |
+
+A source does not identify the plugin, rule, command or motive, or say whether the block was right. `terminal_result` covers every refusal the terminal tool makes itself, such as a denied approval or a rejected working directory; Temper cannot tell them apart. A block without a supported source is still counted, as an unknown source: `missing` (no `error_type`), `unsupported` (any other value, which is discarded), `conflicting` (replays of one call disagree) or `not_recorded` (retained by v0.1).
+
+Unclassified calls have no usable outcome and stay outside the denominators. Their reasons are:
+
+- Any tool: `tool_timeout`, `conflicting`, `not_recorded`.
+- File tools: `missing_status`, `unsupported_status`.
+- `terminal`: `background_process`, `pending_approval`, `error_reply` (an error without a foreground exit), `missing_reply`, `oversized_reply`, `unstructured_reply`, `unsupported_reply`.
+
+Calls with a missing or conflicting identity have no reliable tool or reason, so they are counted for the whole window. "Lost observations" counts only the losses Temper recorded.
+
+`--json` keeps `schema_version` 1 and all v0.1 fields, and adds `diagnosis`:
+
+- `blocks`: for each tool with classified calls, `count`, `distinct_days`, `busiest_day_count`, `classified_unique_denominator` and `classified_days`.
+- `block_sources`: the same counts by `source`. For an unknown source, `source` is `null` and `unknown_reason` is set.
+- `unclassified`: the same counts by tool and `reason`. They add up to `exclusions.unknown_outcome`.
+
+`diagnosis` is `null` when the store cannot be read. That means unknown, not zero.
 
 ## Compare two windows
 
@@ -54,8 +108,14 @@ This is a descriptive comparison of retained observations, not all native attemp
 
 - Temper listens to `post_tool_call` and `on_skill_lifecycle`. File tools use native `ok` and `error` hook heuristics; terminal uses the structured pre-transform reply as described above. Some refusals and agent-loop exits emit no post hook. Empty, missing or oversized native IDs, conflicting observations, and unknown outcomes are excluded from classified denominators. A conflict attaches to the original retained observation, not a new attempt.
 - Skill counts are best-effort notices for successful native create, patch, edit and active load events. A load can be a prompt-path reference, not evidence of effective application. Reuse and reuse after patch are native flags, not causal judgments. Views without a lifecycle notice are not counted, and notices have no skill identity or revision audit trail.
-- Only enumerated observations, UTC dates, counts, and profile-keyed digests of bounded native tool identities enter the store. The public report emits neither the digests nor arguments, results, error text, paths, names or native IDs. The owning profile is fixed at plugin registration. Temper rejects unexpected symlinks, hard links, ownership, permissions, sizes and journal modes in its namespace. It does not repair a corrupt store. This is not protection against a hostile process running under the same Unix account or in the same Hermes process.
+- Only enumerated observations and reasons, UTC dates, counts, and profile-keyed digests of bounded native tool identities enter the store. A reason is always one of the fixed labels listed above; Temper never stores, hashes or prints the producer's own text for it. The public report emits neither the digests nor arguments, results, error text, paths, names or native IDs. The owning profile is fixed at plugin registration. Temper rejects unexpected symlinks, hard links, ownership, permissions, sizes and journal modes in its namespace. It does not repair a corrupt store. This is not protection against a hostile process running under the same Unix account or in the same Hermes process.
 - A registration has a 256-entry queue; its observer performs no database or network I/O. One background writer applies a 20,000-call cap and 30-day retention. The database is capped at 4 MiB and its rollback journal has a separate size budget. SQLite waits up to 40 ms per busy operation, not a hard deadline on the operating system. Collection prunes expired evidence on write, not while idle; reads still exclude expired dates. Native unload and normal process exit attempt a short drain. Startup, queue pressure, lock contention, and interruption can lose evidence. Drops persisted by the writer are attributed to the UTC day they were recorded. Pending counters describe only the reporting process and can overlap the persisted view; do not add them. Zero recorded drops is not proof of completeness.
+
+## Upgrade from v0.1
+
+The first Hermes process that loads v0.2 with Temper enabled, including `temper status` or `temper report`, adds one column to the existing store in a single transaction. All retained observations, their dates, the identity key and the 30-day retention stay the same. v0.1 did not record reasons, so its blocks and unknown outcomes appear as `not_recorded`; a later replay of the same call does not fill them in. `compare` never upgrades the store and gives the same result before and after. If the upgrade cannot finish, the store is left as it was.
+
+Going back is not automatic. v0.1 does not recognize an upgraded store: it reports `unavailable` and records nothing, but leaves the data intact for v0.2. If you may need to go back, stop this profile's Hermes processes and copy the Temper data directory (named below) before you upgrade. A v0.1 process that is still running during the upgrade keeps recording, without reasons.
 
 ## Disable, uninstall or purge
 
